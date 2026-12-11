@@ -151,7 +151,7 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
     // 1. Root serves HTML
     const rootRes = await fetch(`${base}/`);
     expect(rootRes.status).toBe(200);
-    expect(await rootRes.text()).toContain('<!doctype html>');
+    expect((await rootRes.text()).toLowerCase()).toContain('<!doctype html>');
 
     // 2. Live Sync Button (`POST /api/sync`)
     const syncRes = await fetch(`${base}/api/sync`, { method: 'POST', headers });
