@@ -2,13 +2,17 @@ import path from 'node:path';
 import { ClaudeCodeRunner } from './agent/claudeRunner.js';
 import { AgentOrchestrator } from './agent/orchestrator.js';
 import { ensureWorkspaceInitialized, loadConfig } from './config.js';
+import { MultiProviderBrain } from './control/providerAdapter.js';
+import { RuntimeControlPlane } from './control/runtimeState.js';
 import { exportSpreadsheets } from './export/spreadsheet.js';
 import { LearningEngine } from './learning/reflector.js';
 import { runPreflight } from './preflight/detector.js';
 import { formatPreflightCli, runGuidedCliSetup } from './preflight/setupFlow.js';
+import { BondScheduler } from './scheduler/scheduler.js';
 import { BondDatabase } from './storage/db.js';
 import { ControlCenterServer } from './web/server.js';
-import { BaileysGateway } from './whatsapp/gateway.js';
+import { BaileysGateway, type DirectorySyncResult, type SyncedContactDirectoryItem } from './whatsapp/gateway.js';
+import { SELF_CHAT_BOT_PREFIX } from './whatsapp/selfChatBridge.js';
 
 function applyPersistedSettings(
   config: ReturnType<typeof loadConfig>,
@@ -88,17 +92,34 @@ async function main(): Promise<void> {
     return;
   }
 
-  // Full 24/7 Linux Server Daemon Mode
+  // Full 24/7 Linux Server Daemon Mode (Agent Bond v2)
   let preflight = await runPreflight(config);
   console.log(formatPreflightCli(preflight));
 
-  const brain = new ClaudeCodeRunner(config);
+  const runtimeState = new RuntimeControlPlane(db);
+  const primaryClaude = new ClaudeCodeRunner(config);
+  const brain = new MultiProviderBrain(
+    {
+      id: 'claude-pro',
+      label: 'Claude Code CLI (Claude Pro)',
+      run: (ctx) => primaryClaude.run(ctx),
+    },
+    runtimeState
+  );
+
   const learning = new LearningEngine(config, db);
+  let schedulerRef: BondScheduler | null = null;
+
   const orchestrator = new AgentOrchestrator({
     config,
     db,
     transport: gateway,
     brain,
+    runtimeState,
+    onRunScheduledJob: async (jobId) => {
+      if (!schedulerRef) throw new Error('Scheduler not initialized');
+      return schedulerRef.runJobNow(jobId);
+    },
     getTranscriberOptions: () => ({
       ffmpegBin: preflight.ffmpeg.binaryPath,
       whisperBin: preflight.whisper.binaryPath,
@@ -110,8 +131,39 @@ async function main(): Promise<void> {
     },
   });
 
+  const scheduler = new BondScheduler(db, runtimeState, {
+    executeScheduledJob: (job) => orchestrator.executeScheduledJob(job),
+    sendDailyDigest: async (summaryText) => {
+      await orchestrator.notifyOwner(`${SELF_CHAT_BOT_PREFIX} ${summaryText}`);
+    },
+    sendApprovalReminder: async (approvalId, senderName) => {
+      await orchestrator.notifyOwner(
+        `${SELF_CHAT_BOT_PREFIX} Gentle reminder: Approval #${approvalId} (from ${senderName}) has been waiting 24h. Reply "ok ${approvalId}" or review in the Web App.`
+      );
+    },
+  });
+  schedulerRef = scheduler;
+
+  // Load any previously activated groups into gateway allowlist on startup
+  orchestrator.refreshTransportActiveGroups();
+
   gateway.on('routed_message', ({ route, message }) => {
     void orchestrator.handleRoutedMessage(route, message);
+  });
+
+  gateway.on('directory_synced', (result: DirectorySyncResult) => {
+    orchestrator.persistDirectorySyncResult(result);
+  });
+
+  gateway.on('contacts_updated', (contacts: SyncedContactDirectoryItem[]) => {
+    for (const c of contacts) {
+      db.upsertSyncedContact({
+        jid: c.jid,
+        phone: c.phone ?? undefined,
+        displayName: c.displayName,
+        groupJid: c.groupJid ?? undefined,
+      });
+    }
   });
 
   gateway.on('connected', ({ ownJids }: { ownJids: string[] }) => {
@@ -122,9 +174,18 @@ async function main(): Promise<void> {
     orchestrator.log(
       'error',
       'whatsapp',
-      'WhatsApp session logged out. Delete data/auth and scan a fresh QR in Setup & Health.'
+      'WhatsApp session logged out. Delete data/auth and scan a fresh QR in Records & System.'
     );
   });
+
+  // Periodic per-group retention pruning (every 6 hours)
+  const retentionTimer = setInterval(() => {
+    for (const g of db.listSyncedGroups()) {
+      if (g.retentionDays > 0) {
+        db.pruneOldGroupMessages(g.jid, g.retentionDays);
+      }
+    }
+  }, 6 * 60 * 60 * 1000);
 
   const webServer = new ControlCenterServer({
     config,
@@ -136,19 +197,23 @@ async function main(): Promise<void> {
       preflight = r;
     },
     learning,
+    scheduler,
   });
 
   const bound = await webServer.start();
-  console.log(`\nAgent Bond Private Control Center -> http://${bound.host}:${bound.port}`);
+  scheduler.start();
+  console.log(`\nAgent Bond v2 Control Center -> http://${bound.host}:${bound.port}`);
   console.log(`Auth Token -> ${config.webAuthToken}`);
-  if (!config.targetGroupJid) {
-    console.log('No WhatsApp group bound yet — open Setup & Health in the Web UI to scan QR & pick your 1 group.');
+  if (db.listSyncedGroups(true).length === 0 && !config.targetGroupJid) {
+    console.log('No WhatsApp groups activated yet — open the Web UI, scan QR, and click Activate on your work groups.');
   }
 
   await gateway.start({ printTerminalQr: true });
 
   const shutdown = async (signal: string) => {
     console.log(`\nReceived ${signal}, shutting down Agent Bond cleanly...`);
+    clearInterval(retentionTimer);
+    scheduler.stop();
     await gateway.stop();
     await webServer.stop();
     db.close();
