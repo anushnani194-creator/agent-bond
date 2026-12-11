@@ -22,6 +22,31 @@ export interface GroupInfo {
   participantCount: number;
 }
 
+export interface SyncedGroupDirectoryItem {
+  jid: string;
+  subject: string;
+  participantCount: number;
+  participants: Array<{
+    jid: string;
+    phone?: string | null;
+    displayName?: string | null;
+  }>;
+}
+
+export interface SyncedContactDirectoryItem {
+  jid: string;
+  phone?: string | null;
+  displayName: string;
+  source?: 'group_member' | 'whatsapp_contact';
+  groupJid?: string | null;
+}
+
+export interface DirectorySyncResult {
+  groups: SyncedGroupDirectoryItem[];
+  contacts: SyncedContactDirectoryItem[];
+  syncedAt: string;
+}
+
 export interface IncomingNormalizedMessage {
   waMessageId: string;
   remoteJid: string;
@@ -32,6 +57,10 @@ export interface IncomingNormalizedMessage {
   body: string;
   quotedWaMessageId: string | null;
   timestampMs: number;
+  mentionedJids?: string[];
+  quotedParticipantJid?: string | null;
+  isMentioned?: boolean;
+  isReplyToOwner?: boolean;
   attachment?: {
     mimeType: string;
     fileName?: string;
@@ -61,6 +90,11 @@ export interface WhatsAppTransport {
     options?: { quotedWaMessageId?: string }
   ): Promise<string | null>;
   sendSelfChatMessage(text: string): Promise<string | null>;
+  // v2 multi-group, live sync button, and single-use outbound DM extensions
+  getActiveGroupJids?(): string[];
+  setActiveGroupJids?(jids: string[]): void;
+  syncGroupsAndContacts?(): Promise<DirectorySyncResult>;
+  sendOneTimeDm?(targetJid: string, text: string): Promise<string | null>;
 }
 
 export function normalizeJid(jid: string | null | undefined): string {
@@ -76,9 +110,54 @@ export function isGroupJid(jid: string): boolean {
   return jid.toLowerCase().endsWith('@g.us');
 }
 
+export function extractPhoneFromJid(jid: string): string | null {
+  const norm = normalizeJid(jid);
+  const user = norm.split('@')[0] ?? '';
+  const digits = user.replace(/\D/g, '');
+  return digits.length >= 7 ? digits : null;
+}
+
+export function detectMentionOrReply(input: {
+  body: string;
+  mentionedJids?: string[];
+  quotedParticipantJid?: string | null;
+  ownJids: string[];
+  aliases?: string[];
+}): { isMentioned: boolean; isReplyToOwner: boolean } {
+  const ownSet = new Set(input.ownJids.map(normalizeJid).filter(Boolean));
+  const ownPhones = new Set(input.ownJids.map(extractPhoneFromJid).filter((v): v is string => Boolean(v)));
+
+  const mentioned = (input.mentionedJids ?? []).map(normalizeJid).filter(Boolean);
+  let isMentioned = mentioned.some((j) => ownSet.has(j));
+
+  if (!isMentioned && input.body) {
+    const lower = input.body.toLowerCase();
+    const aliases = ['@bond', '@agentbond', ...(input.aliases ?? [])].map((a) =>
+      a.startsWith('@') ? a.toLowerCase() : `@${a.toLowerCase()}`
+    );
+    if (aliases.some((alias) => lower.includes(alias))) {
+      isMentioned = true;
+    }
+    if (!isMentioned) {
+      for (const phone of ownPhones) {
+        if (lower.includes(`@${phone}`)) {
+          isMentioned = true;
+          break;
+        }
+      }
+    }
+  }
+
+  const quotedNorm = normalizeJid(input.quotedParticipantJid);
+  const isReplyToOwner = Boolean(quotedNorm && ownSet.has(quotedNorm));
+
+  return { isMentioned, isReplyToOwner };
+}
+
 /**
- * Pure, deterministic routing gate guaranteeing strict single-group isolation
+ * Pure, deterministic routing gate guaranteeing strict multi-group allowlist isolation
  * on a shared Personal + Business WhatsApp number.
+ * ALL inbound DMs from anyone other than Owner Self-Chat are hard-dropped forever.
  */
 export function classifyIncomingMessage(input: {
   remoteJid: string;
@@ -86,6 +165,7 @@ export function classifyIncomingMessage(input: {
   fromMe: boolean;
   body: string;
   targetGroupJid: string;
+  activeGroupJids?: string[];
   selfChatApprovalsEnabled: boolean;
   ownJids: string[];
   approverJid?: string;
@@ -101,17 +181,27 @@ export function classifyIncomingMessage(input: {
     return { kind: 'ignored', reason: 'bot_self_echo' };
   }
 
-  const target = normalizeJid(input.targetGroupJid);
+  const allowedGroups = new Set<string>();
+  const singleTarget = normalizeJid(input.targetGroupJid);
+  if (singleTarget && isGroupJid(singleTarget)) {
+    allowedGroups.add(singleTarget);
+  }
+  for (const jid of input.activeGroupJids ?? []) {
+    const norm = normalizeJid(jid);
+    if (norm && isGroupJid(norm)) {
+      allowedGroups.add(norm);
+    }
+  }
 
-  // 1. Target Business Group
-  if (target && isGroupJid(target) && remote === target) {
+  // 1. Activated Business Group(s)
+  if (isGroupJid(remote) && allowedGroups.has(remote)) {
     if (input.fromMe) {
       return { kind: 'owner_group_message' };
     }
     return { kind: 'member_group_message' };
   }
 
-  // 2. Optional Owner Self-Chat Approval Companion (never other DMs!)
+  // 2. Owner Self-Chat Companion (never other DMs!)
   if (input.selfChatApprovalsEnabled && !isGroupJid(remote)) {
     const allowedSelf = new Set(
       [...input.ownJids, input.approverJid ?? ''].map(normalizeJid).filter(Boolean)
@@ -124,7 +214,7 @@ export function classifyIncomingMessage(input: {
     }
   }
 
-  // 3. Hard Drop: ALL personal/business DMs and ALL other groups
+  // 3. Hard Drop: ALL personal/business inbound DMs (even replies to 1-time DMs!) and ALL inactive groups
   return {
     kind: 'ignored',
     reason: isGroupJid(remote) ? 'unwatched_group' : 'direct_message_blocked',
@@ -137,14 +227,20 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   private qrDataUrl: string | null = null;
   private ownJids: string[] = [];
   private targetGroupJid: string;
+  private activeGroupJids = new Set<string>();
   private selfChatApprovalsEnabled: boolean;
   private readonly sentMessageIds = new Set<string>();
   private readonly rawMessageCache = new Map<string, WAMessage>();
+  private readonly contactCache = new Map<string, SyncedContactDirectoryItem>();
+  private readonly pendingOneTimeDmGrants = new Set<string>();
   private stopped = false;
 
   constructor(private readonly config: AppConfig) {
     super();
     this.targetGroupJid = config.targetGroupJid;
+    if (config.targetGroupJid) {
+      this.activeGroupJids.add(normalizeJid(config.targetGroupJid));
+    }
     this.selfChatApprovalsEnabled = config.selfChatApprovalsEnabled;
   }
 
@@ -165,7 +261,22 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   }
 
   public setTargetGroupJid(jid: string): void {
-    this.targetGroupJid = jid.trim();
+    const norm = normalizeJid(jid.trim());
+    this.targetGroupJid = norm;
+    if (norm && isGroupJid(norm)) {
+      this.activeGroupJids.add(norm);
+    }
+  }
+
+  public getActiveGroupJids(): string[] {
+    return Array.from(this.activeGroupJids);
+  }
+
+  public setActiveGroupJids(jids: string[]): void {
+    this.activeGroupJids = new Set(jids.map(normalizeJid).filter((j) => isGroupJid(j)));
+    if (this.activeGroupJids.size > 0 && !this.targetGroupJid) {
+      this.targetGroupJid = Array.from(this.activeGroupJids)[0];
+    }
   }
 
   public setSelfChatApprovalsEnabled(enabled: boolean): void {
@@ -201,6 +312,79 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
 
     sock.ev.on('creds.update', saveCreds);
 
+    // Live contact updates from WhatsApp
+    sock.ev.on('contacts.upsert', (contacts) => {
+      const items: SyncedContactDirectoryItem[] = [];
+      for (const c of contacts) {
+        const jid = normalizeJid(c.id);
+        if (!jid || isGroupJid(jid) || jid.endsWith('@broadcast')) continue;
+        const name = (c.name || c.notify || extractPhoneFromJid(jid) || jid).trim();
+        const item: SyncedContactDirectoryItem = {
+          jid,
+          phone: extractPhoneFromJid(jid),
+          displayName: name,
+          source: 'whatsapp_contact',
+        };
+        this.contactCache.set(jid, item);
+        items.push(item);
+      }
+      if (items.length > 0) {
+        this.emit('contacts_updated', items);
+      }
+    });
+
+    sock.ev.on('contacts.update', (updates) => {
+      const items: SyncedContactDirectoryItem[] = [];
+      for (const c of updates) {
+        if (!c.id) continue;
+        const jid = normalizeJid(c.id);
+        if (!jid || isGroupJid(jid)) continue;
+        const prev = this.contactCache.get(jid);
+        const name = (c.name || c.notify || prev?.displayName || extractPhoneFromJid(jid) || jid).trim();
+        const item: SyncedContactDirectoryItem = {
+          jid,
+          phone: extractPhoneFromJid(jid),
+          displayName: name,
+          source: 'whatsapp_contact',
+        };
+        this.contactCache.set(jid, item);
+        items.push(item);
+      }
+      if (items.length > 0) {
+        this.emit('contacts_updated', items);
+      }
+    });
+
+    // Live newly joined / created groups
+    sock.ev.on('groups.upsert', (groups) => {
+      const mapped: SyncedGroupDirectoryItem[] = groups.map((g) => ({
+        jid: normalizeJid(g.id),
+        subject: g.subject || g.id,
+        participantCount: g.participants?.length ?? 0,
+        participants: (g.participants ?? []).map((p) => {
+          const pJid = normalizeJid(p.id);
+          const cached = this.contactCache.get(pJid);
+          return {
+            jid: pJid,
+            phone: extractPhoneFromJid(pJid),
+            displayName: cached?.displayName ?? extractPhoneFromJid(pJid) ?? pJid.split('@')[0],
+          };
+        }),
+      }));
+      if (mapped.length > 0) {
+        this.emit('directory_synced', {
+          groups: mapped,
+          contacts: [],
+          syncedAt: new Date().toISOString(),
+        } satisfies DirectorySyncResult);
+      }
+    });
+
+    sock.ev.on('group-participants.update', () => {
+      // Refresh directory silently when group membership changes
+      void this.syncGroupsAndContacts().catch(() => {});
+    });
+
     sock.ev.on('connection.update', async (update) => {
       const { connection, lastDisconnect, qr } = update;
 
@@ -219,6 +403,8 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         this.ownJids = [user?.id, user?.lid].map(normalizeJid).filter(Boolean);
         this.setStatus('connected');
         this.emit('connected', { ownJids: this.ownJids });
+        // Immediately auto-sync all WhatsApp groups & members on connect
+        void this.syncGroupsAndContacts().catch(() => {});
       }
 
       if (connection === 'close') {
@@ -251,12 +437,29 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         const normalized = this.normalizeBaileysMessage(rawMsg);
         if (!normalized) continue;
 
+        // Opportunistically learn pushName for known senders
+        if (!normalized.fromMe && normalized.senderJid && normalized.senderName && normalized.senderName !== 'Member') {
+          const existing = this.contactCache.get(normalized.senderJid);
+          if (!existing || existing.displayName === existing.phone) {
+            const updated: SyncedContactDirectoryItem = {
+              jid: normalized.senderJid,
+              phone: extractPhoneFromJid(normalized.senderJid),
+              displayName: normalized.senderName,
+              source: 'group_member',
+              groupJid: isGroupJid(normalized.remoteJid) ? normalizeJid(normalized.remoteJid) : null,
+            };
+            this.contactCache.set(normalized.senderJid, updated);
+            this.emit('contacts_updated', [updated]);
+          }
+        }
+
         const route = classifyIncomingMessage({
           remoteJid: normalized.remoteJid,
           waMessageId: normalized.waMessageId,
           fromMe: normalized.fromMe,
           body: normalized.body,
           targetGroupJid: this.targetGroupJid,
+          activeGroupJids: this.getActiveGroupJids(),
           selfChatApprovalsEnabled: this.selfChatApprovalsEnabled,
           ownJids: this.ownJids,
           approverJid: this.config.approverJid,
@@ -287,11 +490,63 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     const groups = await this.sock.groupFetchAllParticipating();
     return Object.values(groups)
       .map((g) => ({
-        jid: g.id,
+        jid: normalizeJid(g.id),
         subject: g.subject || g.id,
         participantCount: g.participants?.length ?? 0,
       }))
       .sort((a, b) => a.subject.localeCompare(b.subject));
+  }
+
+  /**
+   * Live Sync Button & post-QR auto-sync: reloads every joined/created WhatsApp group,
+   * all group members, and cached WhatsApp contacts without overwriting existing settings.
+   */
+  public async syncGroupsAndContacts(): Promise<DirectorySyncResult> {
+    const syncedAt = new Date().toISOString();
+    if (!this.sock || this.status !== 'connected') {
+      return { groups: [], contacts: Array.from(this.contactCache.values()), syncedAt };
+    }
+
+    const rawGroups = await this.sock.groupFetchAllParticipating();
+    const groups: SyncedGroupDirectoryItem[] = [];
+    const contactsMap = new Map<string, SyncedContactDirectoryItem>(this.contactCache);
+
+    for (const g of Object.values(rawGroups)) {
+      const groupJid = normalizeJid(g.id);
+      const participants = (g.participants ?? []).map((p) => {
+        const pJid = normalizeJid(p.id);
+        const phone = extractPhoneFromJid(pJid);
+        const existing = contactsMap.get(pJid);
+        const displayName = existing?.displayName || phone || pJid.split('@')[0] || 'Member';
+        if (!existing && pJid && !isGroupJid(pJid) && !this.ownJids.includes(pJid)) {
+          contactsMap.set(pJid, {
+            jid: pJid,
+            phone,
+            displayName,
+            source: 'group_member',
+            groupJid,
+          });
+        }
+        return { jid: pJid, phone, displayName };
+      });
+
+      groups.push({
+        jid: groupJid,
+        subject: g.subject || groupJid,
+        participantCount: participants.length,
+        participants,
+      });
+    }
+
+    groups.sort((a, b) => a.subject.localeCompare(b.subject));
+    const result: DirectorySyncResult = {
+      groups,
+      contacts: Array.from(contactsMap.values()),
+      syncedAt,
+    };
+
+    this.emit('directory_synced', result);
+    return result;
   }
 
   public async sendTyping(jid: string, durationMs = 900): Promise<void> {
@@ -321,6 +576,26 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     const id = sent?.key?.id ?? null;
     if (id) this.markSentMessageId(id);
     return id;
+  }
+
+  /**
+   * Single-use Outbound DM grant: mints a one-time grant for `targetJid`,
+   * sends ONE direct message, and immediately revokes the grant.
+   * Inbound DMs remain 100% blocked forever in classifyIncomingMessage().
+   */
+  public async sendOneTimeDm(targetJid: string, text: string): Promise<string | null> {
+    const norm = normalizeJid(targetJid);
+    if (!norm || isGroupJid(norm)) {
+      throw new Error('One-Time DM target must be an individual WhatsApp contact JID.');
+    }
+    const grantKey = `${norm}:${Date.now()}`;
+    this.pendingOneTimeDmGrants.add(grantKey);
+    try {
+      const id = await this.sendTextMessage(norm, text);
+      return id;
+    } finally {
+      this.pendingOneTimeDmGrants.delete(grantKey);
+    }
   }
 
   public async sendSelfChatMessage(text: string): Promise<string | null> {
@@ -361,6 +636,8 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     let body = '';
     let mediaType: MediaType = 'text';
     let quotedWaMessageId: string | null = null;
+    let quotedParticipantJid: string | null = null;
+    let mentionedJids: string[] = [];
     let attachment: IncomingNormalizedMessage['attachment'];
 
     if (content.conversation) {
@@ -368,10 +645,14 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     } else if (content.extendedTextMessage) {
       body = content.extendedTextMessage.text ?? '';
       quotedWaMessageId = content.extendedTextMessage.contextInfo?.stanzaId ?? null;
+      quotedParticipantJid = content.extendedTextMessage.contextInfo?.participant ?? null;
+      mentionedJids = content.extendedTextMessage.contextInfo?.mentionedJid ?? [];
     } else if (content.imageMessage) {
       mediaType = 'image';
       body = content.imageMessage.caption ?? '';
       quotedWaMessageId = content.imageMessage.contextInfo?.stanzaId ?? null;
+      quotedParticipantJid = content.imageMessage.contextInfo?.participant ?? null;
+      mentionedJids = content.imageMessage.contextInfo?.mentionedJid ?? [];
       attachment = {
         mimeType: content.imageMessage.mimetype ?? 'image/jpeg',
         download: async () => (await downloadMediaMessage(raw, 'buffer', {})) as Buffer,
@@ -381,6 +662,8 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       mediaType = mime.includes('pdf') ? 'pdf' : 'document';
       body = content.documentMessage.caption ?? '';
       quotedWaMessageId = content.documentMessage.contextInfo?.stanzaId ?? null;
+      quotedParticipantJid = content.documentMessage.contextInfo?.participant ?? null;
+      mentionedJids = content.documentMessage.contextInfo?.mentionedJid ?? [];
       attachment = {
         mimeType: mime,
         fileName: content.documentMessage.fileName ?? undefined,
@@ -390,6 +673,8 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       mediaType = 'audio';
       body = '';
       quotedWaMessageId = content.audioMessage.contextInfo?.stanzaId ?? null;
+      quotedParticipantJid = content.audioMessage.contextInfo?.participant ?? null;
+      mentionedJids = content.audioMessage.contextInfo?.mentionedJid ?? [];
       attachment = {
         mimeType: content.audioMessage.mimetype ?? 'audio/ogg',
         download: async () => (await downloadMediaMessage(raw, 'buffer', {})) as Buffer,
@@ -398,15 +683,26 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       return null;
     }
 
+    const { isMentioned, isReplyToOwner } = detectMentionOrReply({
+      body,
+      mentionedJids,
+      quotedParticipantJid,
+      ownJids: this.ownJids,
+    });
+
     return {
       waMessageId,
-      remoteJid,
+      remoteJid: normalizeJid(remoteJid),
       senderJid,
       senderName,
       fromMe,
       mediaType,
       body: body.trim(),
       quotedWaMessageId,
+      quotedParticipantJid: quotedParticipantJid ? normalizeJid(quotedParticipantJid) : null,
+      mentionedJids: mentionedJids.map(normalizeJid).filter(Boolean),
+      isMentioned,
+      isReplyToOwner,
       timestampMs,
       attachment,
       rawMessage: raw,
