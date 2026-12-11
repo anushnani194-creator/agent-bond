@@ -111,3 +111,26 @@ export function searchGroupHistory(
 
   return hits.slice(0, limit);
 }
+
+/**
+ * Owner-only cross-group search across all activated groups (used exclusively for private
+ * Self-Chat / Web UI `/ask` queries — NEVER passed into group-facing replies).
+ */
+export function searchAllActiveGroupsForOwner(
+  db: BondDatabase,
+  rawQuery: string,
+  limit = 15
+): HistorySearchHit[] {
+  const activeGroups = db.listSyncedGroups(true);
+  const allHits: HistorySearchHit[] = [];
+  const perGroup = Math.max(4, Math.ceil(limit / Math.max(1, activeGroups.length)));
+  for (const g of activeGroups) {
+    const groupHits = searchGroupHistory(db, g.jid, rawQuery, perGroup).map((h) => ({
+      ...h,
+      groupJid: g.jid,
+      snippet: `[${g.subject}] ${h.snippet}`,
+    }));
+    allHits.push(...groupHits);
+  }
+  return allHits.slice(0, limit);
+}

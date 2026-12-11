@@ -10,15 +10,37 @@ import type {
   ExtractedDocument,
   FeedbackRecord,
   GroupMessageRecord,
+  GroupTriggerMode,
   LearningProposalRecord,
   LogLevel,
   MediaType,
   MessageRole,
+  OneTimeDmRecord,
+  OvernightItemRecord,
+  OvernightStatus,
+  PermissionRuleRecord,
+  PermissionRuleType,
+  PermissionTier,
   ProposalStatus,
   ProposalTargetType,
+  RestrictedAlertRecord,
+  ScheduleCadence,
+  ScheduleDeliveryMode,
+  ScheduledJobRecord,
+  SyncedContactRecord,
+  SyncedGroupRecord,
   TaskRecord,
   TaskStatus,
 } from '../types.js';
+
+export function slugifyHandle(input: string, fallback = 'item'): string {
+  const slug = input
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 32);
+  return slug || fallback;
+}
 
 export class BondDatabase {
   public readonly raw: DatabaseSync;
@@ -196,7 +218,135 @@ export class BondDatabase {
       );
 
       CREATE INDEX IF NOT EXISTS idx_activity_logs_created ON activity_logs(id DESC);
+
+      -- ===================== v2 TABLES =====================
+
+      CREATE TABLE IF NOT EXISTS synced_groups (
+        jid TEXT PRIMARY KEY,
+        subject TEXT NOT NULL,
+        handle TEXT NOT NULL,
+        is_active INTEGER NOT NULL DEFAULT 0,
+        is_paused INTEGER NOT NULL DEFAULT 0,
+        trigger_mode TEXT NOT NULL DEFAULT 'mention_only' CHECK(trigger_mode IN ('mention_only','all_work')),
+        reply_to_owner_triggers INTEGER NOT NULL DEFAULT 1,
+        tone_instructions TEXT NOT NULL DEFAULT '',
+        reply_signature TEXT NOT NULL DEFAULT '',
+        enabled_skills_json TEXT NOT NULL DEFAULT '[]',
+        working_hours_json TEXT,
+        retention_days INTEGER NOT NULL DEFAULT 0,
+        participant_count INTEGER NOT NULL DEFAULT 0,
+        synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS synced_contacts (
+        jid TEXT PRIMARY KEY,
+        phone TEXT NOT NULL DEFAULT '',
+        display_name TEXT NOT NULL DEFAULT '',
+        push_name TEXT NOT NULL DEFAULT '',
+        handle TEXT NOT NULL,
+        group_jids_json TEXT NOT NULL DEFAULT '[]',
+        synced_at TEXT NOT NULL DEFAULT (datetime('now')),
+        updated_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS permission_rules (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        tier TEXT NOT NULL CHECK(tier IN ('auto','ask_me','restricted')),
+        scope_group_jid TEXT,
+        rule_type TEXT NOT NULL CHECK(rule_type IN ('tool','skill','topic')),
+        pattern TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        enabled INTEGER NOT NULL DEFAULT 1,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS scheduled_jobs (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        name TEXT NOT NULL,
+        group_jid TEXT NOT NULL,
+        cadence TEXT NOT NULL CHECK(cadence IN ('once','daily','weekly','monthly','cron')),
+        schedule_expr TEXT NOT NULL DEFAULT '',
+        run_at_iso TEXT,
+        timezone TEXT NOT NULL DEFAULT 'Asia/Kolkata',
+        prompt TEXT NOT NULL,
+        skill_name TEXT,
+        delivery_mode TEXT NOT NULL DEFAULT 'direct_send' CHECK(delivery_mode IN ('direct_send','approval_first')),
+        run_during_sleep INTEGER NOT NULL DEFAULT 0,
+        enabled INTEGER NOT NULL DEFAULT 1,
+        next_run_at TEXT,
+        last_run_at TEXT,
+        last_status TEXT,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS overnight_inbox (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
+        group_jid TEXT NOT NULL,
+        wa_message_id TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        preview TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','ran','dismissed')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        resolved_at TEXT
+      );
+
+      CREATE TABLE IF NOT EXISTS restricted_alerts (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        message_id INTEGER REFERENCES group_messages(id) ON DELETE SET NULL,
+        group_jid TEXT NOT NULL,
+        sender_name TEXT NOT NULL,
+        matched_rule TEXT NOT NULL,
+        excerpt TEXT NOT NULL DEFAULT '',
+        acknowledged INTEGER NOT NULL DEFAULT 0,
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
+
+      CREATE TABLE IF NOT EXISTS one_time_dm_log (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        recipient_jid TEXT NOT NULL,
+        recipient_name TEXT NOT NULL,
+        handle_used TEXT NOT NULL,
+        prompt TEXT NOT NULL,
+        message_sent TEXT NOT NULL,
+        status TEXT NOT NULL CHECK(status IN ('sent','failed','blocked')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+      );
     `);
+
+    this.seedDefaultPermissionRules();
+  }
+
+  private seedDefaultPermissionRules(): void {
+    const countRow = this.raw
+      .prepare('SELECT COUNT(*) AS c FROM permission_rules')
+      .get() as { c: number };
+    if (countRow.c > 0) return;
+
+    const defaults: Array<{
+      tier: PermissionTier;
+      ruleType: PermissionRuleType;
+      pattern: string;
+      description: string;
+    }> = [
+      { tier: 'auto', ruleType: 'skill', pattern: 'group-qa', description: 'Routine Q&A from isolated group memory' },
+      { tier: 'auto', ruleType: 'skill', pattern: 'invoice-processing', description: 'Routine invoices within auto-approve limit' },
+      { tier: 'ask_me', ruleType: 'tool', pattern: 'stripe.payment', description: 'Stripe payment links & payment actions' },
+      { tier: 'ask_me', ruleType: 'tool', pattern: 'email.send', description: 'Sending external emails' },
+      { tier: 'restricted', ruleType: 'tool', pattern: 'stripe.refund', description: 'Issuing refunds is hard-blocked' },
+      { tier: 'restricted', ruleType: 'tool', pattern: 'delete.', description: 'Deleting records is hard-blocked' },
+      { tier: 'restricted', ruleType: 'topic', pattern: 'salary', description: 'Never discuss personal/staff salaries in groups' },
+      { tier: 'restricted', ruleType: 'topic', pattern: 'bank password', description: 'Never share banking credentials or OTPs' },
+    ];
+
+    const stmt = this.raw.prepare(
+      `INSERT INTO permission_rules (tier, scope_group_jid, rule_type, pattern, description, enabled)
+       VALUES (?, NULL, ?, ?, ?, 1)`
+    );
+    for (const d of defaults) {
+      stmt.run(d.tier, d.ruleType, d.pattern, d.description);
+    }
   }
 
   // -------------------- Settings --------------------
@@ -839,5 +989,690 @@ export class BondDatabase {
       metaJson: row['meta_json'] != null ? String(row['meta_json']) : null,
       createdAt: String(row['created_at']),
     }));
+  }
+
+  // -------------------- v2: Synced Groups --------------------
+
+  public upsertSyncedGroup(input: {
+    jid: string;
+    subject: string;
+    participantCount: number;
+    defaultActive?: boolean;
+  }): SyncedGroupRecord {
+    const existing = this.getSyncedGroup(input.jid);
+    if (existing) {
+      this.raw
+        .prepare(
+          `UPDATE synced_groups
+           SET subject = ?, participant_count = ?, synced_at = datetime('now'), updated_at = datetime('now')
+           WHERE jid = ?`
+        )
+        .run(input.subject || existing.subject, input.participantCount, input.jid);
+      return this.getSyncedGroup(input.jid)!;
+    }
+
+    const handle = this.allocateUniqueGroupHandle(input.subject || input.jid);
+    this.raw
+      .prepare(
+        `INSERT INTO synced_groups (jid, subject, handle, is_active, participant_count)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.jid,
+        input.subject || input.jid,
+        handle,
+        input.defaultActive ? 1 : 0,
+        input.participantCount
+      );
+    return this.getSyncedGroup(input.jid)!;
+  }
+
+  private allocateUniqueGroupHandle(subject: string): string {
+    const base = slugifyHandle(subject, 'group');
+    let candidate = base;
+    let i = 2;
+    while (
+      this.raw.prepare('SELECT 1 FROM synced_groups WHERE LOWER(handle) = LOWER(?)').get(candidate)
+    ) {
+      candidate = `${base}-${i++}`;
+    }
+    return candidate;
+  }
+
+  public getSyncedGroup(jid: string): SyncedGroupRecord | null {
+    const row = this.raw
+      .prepare('SELECT * FROM synced_groups WHERE jid = ?')
+      .get(jid) as Record<string, unknown> | undefined;
+    return row ? this.mapSyncedGroup(row) : null;
+  }
+
+  public listSyncedGroups(onlyActive = false): SyncedGroupRecord[] {
+    const sql = onlyActive
+      ? 'SELECT * FROM synced_groups WHERE is_active = 1 ORDER BY LOWER(subject) ASC'
+      : 'SELECT * FROM synced_groups ORDER BY is_active DESC, LOWER(subject) ASC';
+    const rows = this.raw.prepare(sql).all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSyncedGroup(r));
+  }
+
+  public updateGroupConfig(
+    jid: string,
+    patch: Partial<{
+      handle: string;
+      isActive: boolean;
+      isPaused: boolean;
+      triggerMode: GroupTriggerMode;
+      replyToOwnerTriggers: boolean;
+      toneInstructions: string;
+      replySignature: string;
+      enabledSkills: string[];
+      workingHoursJson: string | null;
+      retentionDays: number;
+    }>
+  ): SyncedGroupRecord | null {
+    const fields: string[] = [];
+    const vals: Array<string | number | null> = [];
+
+    if (patch.handle !== undefined) {
+      fields.push('handle = ?');
+      vals.push(slugifyHandle(patch.handle, 'group'));
+    }
+    if (patch.isActive !== undefined) {
+      fields.push('is_active = ?');
+      vals.push(patch.isActive ? 1 : 0);
+    }
+    if (patch.isPaused !== undefined) {
+      fields.push('is_paused = ?');
+      vals.push(patch.isPaused ? 1 : 0);
+    }
+    if (patch.triggerMode !== undefined) {
+      fields.push('trigger_mode = ?');
+      vals.push(patch.triggerMode);
+    }
+    if (patch.replyToOwnerTriggers !== undefined) {
+      fields.push('reply_to_owner_triggers = ?');
+      vals.push(patch.replyToOwnerTriggers ? 1 : 0);
+    }
+    if (patch.toneInstructions !== undefined) {
+      fields.push('tone_instructions = ?');
+      vals.push(patch.toneInstructions);
+    }
+    if (patch.replySignature !== undefined) {
+      fields.push('reply_signature = ?');
+      vals.push(patch.replySignature);
+    }
+    if (patch.enabledSkills !== undefined) {
+      fields.push('enabled_skills_json = ?');
+      vals.push(JSON.stringify(patch.enabledSkills));
+    }
+    if (patch.workingHoursJson !== undefined) {
+      fields.push('working_hours_json = ?');
+      vals.push(patch.workingHoursJson);
+    }
+    if (patch.retentionDays !== undefined) {
+      fields.push('retention_days = ?');
+      vals.push(Math.max(0, Math.floor(patch.retentionDays)));
+    }
+    if (fields.length === 0) return this.getSyncedGroup(jid);
+
+    fields.push(`updated_at = datetime('now')`);
+    vals.push(jid);
+    this.raw.prepare(`UPDATE synced_groups SET ${fields.join(', ')} WHERE jid = ?`).run(...vals);
+    return this.getSyncedGroup(jid);
+  }
+
+  private mapSyncedGroup(row: Record<string, unknown>): SyncedGroupRecord {
+    return {
+      jid: String(row['jid']),
+      subject: String(row['subject']),
+      handle: String(row['handle']),
+      isActive: Number(row['is_active']) === 1,
+      isPaused: Number(row['is_paused']) === 1,
+      triggerMode: row['trigger_mode'] as GroupTriggerMode,
+      replyToOwnerTriggers: Number(row['reply_to_owner_triggers']) === 1,
+      toneInstructions: String(row['tone_instructions'] ?? ''),
+      replySignature: String(row['reply_signature'] ?? ''),
+      enabledSkillsJson: String(row['enabled_skills_json'] ?? '[]'),
+      workingHoursJson: row['working_hours_json'] != null ? String(row['working_hours_json']) : null,
+      retentionDays: Number(row['retention_days'] ?? 0),
+      participantCount: Number(row['participant_count'] ?? 0),
+      syncedAt: String(row['synced_at']),
+      updatedAt: String(row['updated_at']),
+    };
+  }
+
+  // -------------------- v2: Synced Contacts / Members --------------------
+
+  public upsertSyncedContact(input: {
+    jid: string;
+    phone?: string;
+    displayName?: string;
+    pushName?: string;
+    groupJid?: string;
+  }): SyncedContactRecord {
+    const phone = input.phone ?? input.jid.split('@')[0]?.split(':')[0] ?? '';
+    const existing = this.getSyncedContact(input.jid);
+
+    if (existing) {
+      const groups = new Set<string>(JSON.parse(existing.groupJidsJson || '[]') as string[]);
+      if (input.groupJid) groups.add(input.groupJid);
+      const displayName = input.displayName?.trim() || existing.displayName;
+      const pushName = input.pushName?.trim() || existing.pushName;
+      this.raw
+        .prepare(
+          `UPDATE synced_contacts
+           SET phone = ?, display_name = ?, push_name = ?, group_jids_json = ?,
+               synced_at = datetime('now'), updated_at = datetime('now')
+           WHERE jid = ?`
+        )
+        .run(
+          phone || existing.phone,
+          displayName,
+          pushName,
+          JSON.stringify([...groups]),
+          input.jid
+        );
+      return this.getSyncedContact(input.jid)!;
+    }
+
+    const bestName = input.displayName?.trim() || input.pushName?.trim() || phone || 'contact';
+    const handle = this.allocateUniqueContactHandle(bestName);
+    const groups = input.groupJid ? [input.groupJid] : [];
+    this.raw
+      .prepare(
+        `INSERT INTO synced_contacts (jid, phone, display_name, push_name, handle, group_jids_json)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.jid,
+        phone,
+        input.displayName?.trim() ?? '',
+        input.pushName?.trim() ?? '',
+        handle,
+        JSON.stringify(groups)
+      );
+    return this.getSyncedContact(input.jid)!;
+  }
+
+  private allocateUniqueContactHandle(name: string): string {
+    const base = slugifyHandle(name, 'user');
+    let candidate = base;
+    let i = 2;
+    while (
+      this.raw.prepare('SELECT 1 FROM synced_contacts WHERE LOWER(handle) = LOWER(?)').get(candidate)
+    ) {
+      candidate = `${base}-${i++}`;
+    }
+    return candidate;
+  }
+
+  public getSyncedContact(jid: string): SyncedContactRecord | null {
+    const row = this.raw
+      .prepare('SELECT * FROM synced_contacts WHERE jid = ?')
+      .get(jid) as Record<string, unknown> | undefined;
+    return row ? this.mapSyncedContact(row) : null;
+  }
+
+  public listSyncedContacts(limit = 500): SyncedContactRecord[] {
+    const rows = this.raw
+      .prepare('SELECT * FROM synced_contacts ORDER BY LOWER(COALESCE(NULLIF(display_name,\'\'), NULLIF(push_name,\'\'), phone)) ASC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSyncedContact(r));
+  }
+
+  public updateContactMeta(
+    jid: string,
+    patch: Partial<{ handle: string; displayName: string }>
+  ): SyncedContactRecord | null {
+    const fields: string[] = [];
+    const vals: Array<string> = [];
+    if (patch.handle !== undefined) {
+      fields.push('handle = ?');
+      vals.push(slugifyHandle(patch.handle, 'user'));
+    }
+    if (patch.displayName !== undefined) {
+      fields.push('display_name = ?');
+      vals.push(patch.displayName.trim());
+    }
+    if (fields.length === 0) return this.getSyncedContact(jid);
+    fields.push(`updated_at = datetime('now')`);
+    vals.push(jid);
+    this.raw.prepare(`UPDATE synced_contacts SET ${fields.join(', ')} WHERE jid = ?`).run(...vals);
+    return this.getSyncedContact(jid);
+  }
+
+  private mapSyncedContact(row: Record<string, unknown>): SyncedContactRecord {
+    return {
+      jid: String(row['jid']),
+      phone: String(row['phone'] ?? ''),
+      displayName: String(row['display_name'] ?? ''),
+      pushName: String(row['push_name'] ?? ''),
+      handle: String(row['handle']),
+      groupJidsJson: String(row['group_jids_json'] ?? '[]'),
+      syncedAt: String(row['synced_at']),
+      updatedAt: String(row['updated_at']),
+    };
+  }
+
+  // -------------------- v2: 3-Tier Permission Rules --------------------
+
+  public addPermissionRule(input: {
+    tier: PermissionTier;
+    scopeGroupJid?: string | null;
+    ruleType: PermissionRuleType;
+    pattern: string;
+    description?: string;
+    enabled?: boolean;
+  }): PermissionRuleRecord {
+    const res = this.raw
+      .prepare(
+        `INSERT INTO permission_rules (tier, scope_group_jid, rule_type, pattern, description, enabled)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.tier,
+        input.scopeGroupJid ?? null,
+        input.ruleType,
+        input.pattern.trim().toLowerCase(),
+        input.description?.trim() ?? '',
+        input.enabled === false ? 0 : 1
+      );
+    const row = this.raw
+      .prepare('SELECT * FROM permission_rules WHERE id = ?')
+      .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
+    return this.mapPermissionRule(row);
+  }
+
+  public listPermissionRules(scopeGroupJid?: string | null): PermissionRuleRecord[] {
+    const rows =
+      scopeGroupJid !== undefined
+        ? (this.raw
+            .prepare(
+              `SELECT * FROM permission_rules
+               WHERE scope_group_jid IS NULL OR scope_group_jid = ?
+               ORDER BY CASE WHEN scope_group_jid IS NULL THEN 1 ELSE 0 END, id ASC`
+            )
+            .all(scopeGroupJid) as Array<Record<string, unknown>>)
+        : (this.raw
+            .prepare('SELECT * FROM permission_rules ORDER BY id DESC')
+            .all() as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapPermissionRule(r));
+  }
+
+  public updatePermissionRule(
+    id: number,
+    patch: Partial<{ tier: PermissionTier; pattern: string; description: string; enabled: boolean }>
+  ): void {
+    const fields: string[] = [];
+    const vals: Array<string | number> = [];
+    if (patch.tier !== undefined) {
+      fields.push('tier = ?');
+      vals.push(patch.tier);
+    }
+    if (patch.pattern !== undefined) {
+      fields.push('pattern = ?');
+      vals.push(patch.pattern.trim().toLowerCase());
+    }
+    if (patch.description !== undefined) {
+      fields.push('description = ?');
+      vals.push(patch.description.trim());
+    }
+    if (patch.enabled !== undefined) {
+      fields.push('enabled = ?');
+      vals.push(patch.enabled ? 1 : 0);
+    }
+    if (fields.length === 0) return;
+    vals.push(id);
+    this.raw.prepare(`UPDATE permission_rules SET ${fields.join(', ')} WHERE id = ?`).run(...vals);
+  }
+
+  public deletePermissionRule(id: number): void {
+    this.raw.prepare('DELETE FROM permission_rules WHERE id = ?').run(id);
+  }
+
+  private mapPermissionRule(row: Record<string, unknown>): PermissionRuleRecord {
+    return {
+      id: Number(row['id']),
+      tier: row['tier'] as PermissionTier,
+      scopeGroupJid: row['scope_group_jid'] != null ? String(row['scope_group_jid']) : null,
+      ruleType: row['rule_type'] as PermissionRuleType,
+      pattern: String(row['pattern']),
+      description: String(row['description'] ?? ''),
+      enabled: Number(row['enabled']) === 1,
+      createdAt: String(row['created_at']),
+    };
+  }
+
+  // -------------------- v2: Scheduled Jobs --------------------
+
+  public createScheduledJob(input: {
+    name: string;
+    groupJid: string;
+    cadence: ScheduleCadence;
+    scheduleExpr: string;
+    runAtIso?: string | null;
+    timezone?: string;
+    prompt: string;
+    skillName?: string | null;
+    deliveryMode?: ScheduleDeliveryMode;
+    runDuringSleep?: boolean;
+    enabled?: boolean;
+    nextRunAt?: string | null;
+  }): ScheduledJobRecord {
+    const res = this.raw
+      .prepare(
+        `INSERT INTO scheduled_jobs (
+          name, group_jid, cadence, schedule_expr, run_at_iso, timezone, prompt,
+          skill_name, delivery_mode, run_during_sleep, enabled, next_run_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.name.trim(),
+        input.groupJid,
+        input.cadence,
+        input.scheduleExpr.trim(),
+        input.runAtIso ?? null,
+        input.timezone ?? 'Asia/Kolkata',
+        input.prompt.trim(),
+        input.skillName ?? null,
+        input.deliveryMode ?? 'direct_send',
+        input.runDuringSleep ? 1 : 0,
+        input.enabled === false ? 0 : 1,
+        input.nextRunAt ?? null
+      );
+    return this.getScheduledJobById(Number(res.lastInsertRowid))!;
+  }
+
+  public getScheduledJobById(id: number): ScheduledJobRecord | null {
+    const row = this.raw
+      .prepare('SELECT * FROM scheduled_jobs WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapScheduledJob(row) : null;
+  }
+
+  public listScheduledJobs(): ScheduledJobRecord[] {
+    const rows = this.raw
+      .prepare('SELECT * FROM scheduled_jobs ORDER BY id DESC')
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapScheduledJob(r));
+  }
+
+  public updateScheduledJob(
+    id: number,
+    patch: Partial<{
+      name: string;
+      groupJid: string;
+      cadence: ScheduleCadence;
+      scheduleExpr: string;
+      runAtIso: string | null;
+      timezone: string;
+      prompt: string;
+      skillName: string | null;
+      deliveryMode: ScheduleDeliveryMode;
+      runDuringSleep: boolean;
+      enabled: boolean;
+      nextRunAt: string | null;
+      lastRunAt: string | null;
+      lastStatus: string | null;
+    }>
+  ): ScheduledJobRecord | null {
+    const fields: string[] = [];
+    const vals: Array<string | number | null> = [];
+    if (patch.name !== undefined) { fields.push('name = ?'); vals.push(patch.name.trim()); }
+    if (patch.groupJid !== undefined) { fields.push('group_jid = ?'); vals.push(patch.groupJid); }
+    if (patch.cadence !== undefined) { fields.push('cadence = ?'); vals.push(patch.cadence); }
+    if (patch.scheduleExpr !== undefined) { fields.push('schedule_expr = ?'); vals.push(patch.scheduleExpr); }
+    if (patch.runAtIso !== undefined) { fields.push('run_at_iso = ?'); vals.push(patch.runAtIso); }
+    if (patch.timezone !== undefined) { fields.push('timezone = ?'); vals.push(patch.timezone); }
+    if (patch.prompt !== undefined) { fields.push('prompt = ?'); vals.push(patch.prompt); }
+    if (patch.skillName !== undefined) { fields.push('skill_name = ?'); vals.push(patch.skillName); }
+    if (patch.deliveryMode !== undefined) { fields.push('delivery_mode = ?'); vals.push(patch.deliveryMode); }
+    if (patch.runDuringSleep !== undefined) { fields.push('run_during_sleep = ?'); vals.push(patch.runDuringSleep ? 1 : 0); }
+    if (patch.enabled !== undefined) { fields.push('enabled = ?'); vals.push(patch.enabled ? 1 : 0); }
+    if (patch.nextRunAt !== undefined) { fields.push('next_run_at = ?'); vals.push(patch.nextRunAt); }
+    if (patch.lastRunAt !== undefined) { fields.push('last_run_at = ?'); vals.push(patch.lastRunAt); }
+    if (patch.lastStatus !== undefined) { fields.push('last_status = ?'); vals.push(patch.lastStatus); }
+    if (fields.length === 0) return this.getScheduledJobById(id);
+    vals.push(id);
+    this.raw.prepare(`UPDATE scheduled_jobs SET ${fields.join(', ')} WHERE id = ?`).run(...vals);
+    return this.getScheduledJobById(id);
+  }
+
+  public deleteScheduledJob(id: number): void {
+    this.raw.prepare('DELETE FROM scheduled_jobs WHERE id = ?').run(id);
+  }
+
+  private mapScheduledJob(row: Record<string, unknown>): ScheduledJobRecord {
+    return {
+      id: Number(row['id']),
+      name: String(row['name']),
+      groupJid: String(row['group_jid']),
+      cadence: row['cadence'] as ScheduleCadence,
+      scheduleExpr: String(row['schedule_expr'] ?? ''),
+      runAtIso: row['run_at_iso'] != null ? String(row['run_at_iso']) : null,
+      timezone: String(row['timezone'] ?? 'Asia/Kolkata'),
+      prompt: String(row['prompt']),
+      skillName: row['skill_name'] != null ? String(row['skill_name']) : null,
+      deliveryMode: row['delivery_mode'] as ScheduleDeliveryMode,
+      runDuringSleep: Number(row['run_during_sleep']) === 1,
+      enabled: Number(row['enabled']) === 1,
+      nextRunAt: row['next_run_at'] != null ? String(row['next_run_at']) : null,
+      lastRunAt: row['last_run_at'] != null ? String(row['last_run_at']) : null,
+      lastStatus: row['last_status'] != null ? String(row['last_status']) : null,
+      createdAt: String(row['created_at']),
+    };
+  }
+
+  // -------------------- v2: Overnight ("While You Slept") Inbox --------------------
+
+  public addOvernightItem(input: {
+    messageId: number;
+    groupJid: string;
+    waMessageId: string;
+    senderName: string;
+    preview: string;
+  }): OvernightItemRecord {
+    const res = this.raw
+      .prepare(
+        `INSERT INTO overnight_inbox (message_id, group_jid, wa_message_id, sender_name, preview)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(input.messageId, input.groupJid, input.waMessageId, input.senderName, input.preview);
+    return this.getOvernightItemById(Number(res.lastInsertRowid))!;
+  }
+
+  public getOvernightItemById(id: number): OvernightItemRecord | null {
+    const row = this.raw
+      .prepare('SELECT * FROM overnight_inbox WHERE id = ?')
+      .get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapOvernightItem(row) : null;
+  }
+
+  public listOvernightItems(status?: OvernightStatus, limit = 100): OvernightItemRecord[] {
+    const rows = status
+      ? (this.raw
+          .prepare('SELECT * FROM overnight_inbox WHERE status = ? ORDER BY id DESC LIMIT ?')
+          .all(status, limit) as Array<Record<string, unknown>>)
+      : (this.raw
+          .prepare('SELECT * FROM overnight_inbox ORDER BY id DESC LIMIT ?')
+          .all(limit) as Array<Record<string, unknown>>);
+    return rows.map((r) => this.mapOvernightItem(r));
+  }
+
+  public resolveOvernightItem(id: number, status: Exclude<OvernightStatus, 'pending'>): OvernightItemRecord | null {
+    this.raw
+      .prepare(`UPDATE overnight_inbox SET status = ?, resolved_at = datetime('now') WHERE id = ?`)
+      .run(status, id);
+    return this.getOvernightItemById(id);
+  }
+
+  private mapOvernightItem(row: Record<string, unknown>): OvernightItemRecord {
+    return {
+      id: Number(row['id']),
+      messageId: Number(row['message_id']),
+      groupJid: String(row['group_jid']),
+      waMessageId: String(row['wa_message_id']),
+      senderName: String(row['sender_name']),
+      preview: String(row['preview'] ?? ''),
+      status: row['status'] as OvernightStatus,
+      createdAt: String(row['created_at']),
+      resolvedAt: row['resolved_at'] != null ? String(row['resolved_at']) : null,
+    };
+  }
+
+  // -------------------- v2: Restricted Alerts & One-Time DM Audit --------------------
+
+  public addRestrictedAlert(input: {
+    messageId: number | null;
+    groupJid: string;
+    senderName: string;
+    matchedRule: string;
+    excerpt: string;
+  }): RestrictedAlertRecord {
+    const res = this.raw
+      .prepare(
+        `INSERT INTO restricted_alerts (message_id, group_jid, sender_name, matched_rule, excerpt)
+         VALUES (?, ?, ?, ?, ?)`
+      )
+      .run(input.messageId, input.groupJid, input.senderName, input.matchedRule, input.excerpt.slice(0, 300));
+    const row = this.raw
+      .prepare('SELECT * FROM restricted_alerts WHERE id = ?')
+      .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
+    return this.mapRestrictedAlert(row);
+  }
+
+  public listRestrictedAlerts(onlyUnacked = false, limit = 100): RestrictedAlertRecord[] {
+    const sql = onlyUnacked
+      ? 'SELECT * FROM restricted_alerts WHERE acknowledged = 0 ORDER BY id DESC LIMIT ?'
+      : 'SELECT * FROM restricted_alerts ORDER BY id DESC LIMIT ?';
+    const rows = this.raw.prepare(sql).all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapRestrictedAlert(r));
+  }
+
+  public acknowledgeRestrictedAlert(id: number): void {
+    this.raw.prepare('UPDATE restricted_alerts SET acknowledged = 1 WHERE id = ?').run(id);
+  }
+
+  private mapRestrictedAlert(row: Record<string, unknown>): RestrictedAlertRecord {
+    return {
+      id: Number(row['id']),
+      messageId: row['message_id'] != null ? Number(row['message_id']) : null,
+      groupJid: String(row['group_jid']),
+      senderName: String(row['sender_name']),
+      matchedRule: String(row['matched_rule']),
+      excerpt: String(row['excerpt'] ?? ''),
+      acknowledged: Number(row['acknowledged']) === 1,
+      createdAt: String(row['created_at']),
+    };
+  }
+
+  public addOneTimeDmLog(input: {
+    recipientJid: string;
+    recipientName: string;
+    handleUsed: string;
+    prompt: string;
+    messageSent: string;
+    status: OneTimeDmRecord['status'];
+  }): OneTimeDmRecord {
+    const res = this.raw
+      .prepare(
+        `INSERT INTO one_time_dm_log (recipient_jid, recipient_name, handle_used, prompt, message_sent, status)
+         VALUES (?, ?, ?, ?, ?, ?)`
+      )
+      .run(
+        input.recipientJid,
+        input.recipientName,
+        input.handleUsed,
+        input.prompt,
+        input.messageSent,
+        input.status
+      );
+    const row = this.raw
+      .prepare('SELECT * FROM one_time_dm_log WHERE id = ?')
+      .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
+    return {
+      id: Number(row['id']),
+      recipientJid: String(row['recipient_jid']),
+      recipientName: String(row['recipient_name']),
+      handleUsed: String(row['handle_used']),
+      prompt: String(row['prompt']),
+      messageSent: String(row['message_sent']),
+      status: row['status'] as OneTimeDmRecord['status'],
+      createdAt: String(row['created_at']),
+    };
+  }
+
+  public listOneTimeDmLogs(limit = 100): OneTimeDmRecord[] {
+    const rows = this.raw
+      .prepare('SELECT * FROM one_time_dm_log ORDER BY id DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((row) => ({
+      id: Number(row['id']),
+      recipientJid: String(row['recipient_jid']),
+      recipientName: String(row['recipient_name']),
+      handleUsed: String(row['handle_used']),
+      prompt: String(row['prompt']),
+      messageSent: String(row['message_sent']),
+      status: row['status'] as OneTimeDmRecord['status'],
+      createdAt: String(row['created_at']),
+    }));
+  }
+
+  // -------------------- v2: Retention & Daily Digest --------------------
+
+  public pruneOldGroupMessages(groupJid: string, retentionDays: number): number {
+    if (retentionDays <= 0) return 0;
+    const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
+    const res = this.raw
+      .prepare('DELETE FROM group_messages WHERE group_jid = ? AND timestamp_ms < ?')
+      .run(groupJid, cutoffMs);
+    return Number(res.changes);
+  }
+
+  public listDocumentsByGroup(groupJid: string, limit = 200): DocumentRecord[] {
+    const rows = this.raw
+      .prepare('SELECT * FROM documents WHERE group_jid = ? ORDER BY id DESC LIMIT ?')
+      .all(groupJid, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapDocument(r));
+  }
+
+  public getDailyDigestStats(sinceSqliteDateTime?: string): {
+    activeGroups: number;
+    tasksCompleted: number;
+    approvalsPending: number;
+    approvalsResolved: number;
+    overnightPending: number;
+    restrictedBlocked: number;
+    oneTimeDmsSent: number;
+    documentsLogged: number;
+    totalLoggedAmount: number;
+  } {
+    const since = sinceSqliteDateTime ?? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+
+    const activeGroups = Number((this.raw.prepare('SELECT COUNT(*) AS c FROM synced_groups WHERE is_active = 1').get() as { c: number }).c);
+    const tasksCompleted = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM tasks WHERE status = 'completed' AND created_at >= ?`).get(since) as { c: number }).c);
+    const approvalsPending = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'`).get() as { c: number }).c);
+    const approvalsResolved = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM approvals WHERE status != 'pending' AND resolved_at >= ?`).get(since) as { c: number }).c);
+    const overnightPending = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM overnight_inbox WHERE status = 'pending'`).get() as { c: number }).c);
+    const restrictedBlocked = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM restricted_alerts WHERE created_at >= ?`).get(since) as { c: number }).c);
+    const oneTimeDmsSent = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM one_time_dm_log WHERE status = 'sent' AND created_at >= ?`).get(since) as { c: number }).c);
+    const docAgg = this.raw
+      .prepare(
+        `SELECT COUNT(*) AS c, COALESCE(SUM(total_amount), 0) AS sum_amt
+         FROM documents
+         WHERE status IN ('auto_approved','approved') AND created_at >= ?`
+      )
+      .get(since) as { c: number; sum_amt: number };
+
+    return {
+      activeGroups,
+      tasksCompleted,
+      approvalsPending,
+      approvalsResolved,
+      overnightPending,
+      restrictedBlocked,
+      oneTimeDmsSent,
+      documentsLogged: Number(docAgg.c),
+      totalLoggedAmount: Number(docAgg.sum_amt ?? 0),
+    };
   }
 }
