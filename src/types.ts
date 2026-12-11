@@ -9,6 +9,120 @@ export type ProposalStatus = 'pending' | 'accepted' | 'dismissed' | 'rolled_back
 export type ProposalTargetType = 'memory' | 'skill';
 export type LogLevel = 'info' | 'warn' | 'error' | 'debug';
 
+// --- v2 Types ---
+export type GroupTriggerMode = 'mention_only' | 'all_work';
+export type PermissionTier = 'auto' | 'ask_me' | 'restricted';
+export type PermissionRuleType = 'tool' | 'skill' | 'topic';
+export type ScheduleCadence = 'once' | 'daily' | 'weekly' | 'monthly' | 'cron';
+export type ScheduleDeliveryMode = 'direct_send' | 'approval_first';
+export type ControlSurfaceMode = 'auto' | 'force_self_chat' | 'web_only';
+export type ActiveControlSurface = 'web' | 'self_chat';
+export type OvernightStatus = 'pending' | 'ran' | 'dismissed';
+
+export interface WorkingHoursSchedule {
+  enabled: boolean;
+  timezone: string;
+  /** 0 = Sunday ... 6 = Saturday */
+  days: number[];
+  /** HH:mm 24-hour format */
+  startTime: string;
+  /** HH:mm 24-hour format */
+  endTime: string;
+}
+
+export interface SyncedGroupRecord {
+  jid: string;
+  subject: string;
+  handle: string;
+  isActive: boolean;
+  isPaused: boolean;
+  triggerMode: GroupTriggerMode;
+  replyToOwnerTriggers: boolean;
+  toneInstructions: string;
+  replySignature: string;
+  enabledSkillsJson: string;
+  workingHoursJson: string | null;
+  retentionDays: number;
+  participantCount: number;
+  syncedAt: string;
+  updatedAt: string;
+}
+
+export interface SyncedContactRecord {
+  jid: string;
+  phone: string;
+  displayName: string;
+  pushName: string;
+  handle: string;
+  groupJidsJson: string;
+  syncedAt: string;
+  updatedAt: string;
+}
+
+export interface PermissionRuleRecord {
+  id: number;
+  tier: PermissionTier;
+  scopeGroupJid: string | null;
+  ruleType: PermissionRuleType;
+  pattern: string;
+  description: string;
+  enabled: boolean;
+  createdAt: string;
+}
+
+export interface ScheduledJobRecord {
+  id: number;
+  name: string;
+  groupJid: string;
+  cadence: ScheduleCadence;
+  scheduleExpr: string;
+  runAtIso: string | null;
+  timezone: string;
+  prompt: string;
+  skillName: string | null;
+  deliveryMode: ScheduleDeliveryMode;
+  runDuringSleep: boolean;
+  enabled: boolean;
+  nextRunAt: string | null;
+  lastRunAt: string | null;
+  lastStatus: string | null;
+  createdAt: string;
+}
+
+export interface OvernightItemRecord {
+  id: number;
+  messageId: number;
+  groupJid: string;
+  waMessageId: string;
+  senderName: string;
+  preview: string;
+  status: OvernightStatus;
+  createdAt: string;
+  resolvedAt: string | null;
+}
+
+export interface RestrictedAlertRecord {
+  id: number;
+  messageId: number | null;
+  groupJid: string;
+  senderName: string;
+  matchedRule: string;
+  excerpt: string;
+  acknowledged: boolean;
+  createdAt: string;
+}
+
+export interface OneTimeDmRecord {
+  id: number;
+  recipientJid: string;
+  recipientName: string;
+  handleUsed: string;
+  prompt: string;
+  messageSent: string;
+  status: 'sent' | 'failed' | 'blocked';
+  createdAt: string;
+}
+
 export const LineItemSchema = z.object({
   description: z.string(),
   quantity: z.number().nullable().default(null),
@@ -244,6 +358,7 @@ export interface HistorySearchHit {
   timestamp: string;
   sender: string;
   role?: MessageRole;
+  groupJid?: string;
   snippet: string;
   attachmentPath?: string | null;
 }
