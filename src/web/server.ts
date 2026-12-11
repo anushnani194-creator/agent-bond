@@ -2,14 +2,27 @@ import crypto from 'node:crypto';
 import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { AgentOrchestrator } from '../agent/orchestrator.js';
 import { discoverWorkspaceAssets } from '../agent/claudeRunner.js';
+import { importWhatsAppChatExport } from '../control/chatImport.js';
 import { exportSpreadsheets } from '../export/spreadsheet.js';
 import { runPreflight } from '../preflight/detector.js';
 import { buildSetupGuide } from '../preflight/setupFlow.js';
+import { computeNextRunAt, type BondScheduler } from '../scheduler/scheduler.js';
 import type { BondDatabase } from '../storage/db.js';
 import { searchGroupHistory } from '../storage/historySearch.js';
-import type { AppConfig, PreflightReport } from '../types.js';
+import type {
+  AppConfig,
+  ControlSurfaceMode,
+  GroupTriggerMode,
+  PermissionRuleType,
+  PermissionTier,
+  PreflightReport,
+  ScheduleCadence,
+  ScheduleDeliveryMode,
+  WorkingHoursSchedule,
+} from '../types.js';
 import type { WhatsAppTransport } from '../whatsapp/gateway.js';
 import { renderControlCenterHtml } from './ui.js';
 
@@ -28,9 +41,22 @@ export interface WebServerDeps {
   getPreflight: () => PreflightReport;
   setPreflight: (report: PreflightReport) => void;
   learning?: LearningController;
+  scheduler?: BondScheduler;
 }
 
 const COOKIE_NAME = 'bond_session';
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+const STATIC_MIME: Record<string, string> = {
+  '.html': 'text/html; charset=utf-8',
+  '.js': 'application/javascript; charset=utf-8',
+  '.css': 'text/css; charset=utf-8',
+  '.svg': 'image/svg+xml',
+  '.png': 'image/png',
+  '.ico': 'image/x-icon',
+  '.json': 'application/json; charset=utf-8',
+  '.woff2': 'font/woff2',
+};
 
 function safeEqual(a: string, b: string): boolean {
   const ab = Buffer.from(a, 'utf8');
@@ -50,13 +76,13 @@ function parseCookies(header: string | undefined): Record<string, string> {
   return out;
 }
 
-async function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+async function readJsonBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): Promise<Record<string, unknown>> {
   const chunks: Buffer[] = [];
   let total = 0;
   for await (const chunk of req) {
     const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
     total += buf.length;
-    if (total > 2 * 1024 * 1024) {
+    if (total > maxBytes) {
       throw new Error('Request body too large');
     }
     chunks.push(buf);
@@ -72,6 +98,20 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
     'Cache-Control': 'no-store',
   });
   res.end(body);
+}
+
+function resolveWebDistDir(): string | null {
+  const candidates = [
+    path.resolve(process.cwd(), 'dist', 'web'),
+    path.resolve(__dirname, '..', 'web'),
+    path.resolve(__dirname, '..', '..', 'dist', 'web'),
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'index.html'))) {
+      return dir;
+    }
+  }
+  return null;
 }
 
 export class ControlCenterServer {
@@ -91,10 +131,24 @@ export class ControlCenterServer {
         client.write(line);
       }
     };
-    deps.orchestrator.on('log', () => broadcast('log'));
-    deps.orchestrator.on('approval_created', () => broadcast('approval_created'));
-    deps.orchestrator.on('approval_updated', () => broadcast('approval_updated'));
-    deps.orchestrator.on('message_recorded', () => broadcast('message_recorded'));
+
+    const events = [
+      'log',
+      'approval_created',
+      'approval_updated',
+      'message_recorded',
+      'directory_synced',
+      'control_updated',
+      'overnight_created',
+      'overnight_updated',
+      'restricted_alert',
+      'one_time_dm_sent',
+      'task_completed',
+    ];
+    for (const ev of events) {
+      deps.orchestrator.on(ev, () => broadcast(ev));
+    }
+    deps.scheduler?.on('job_executed', () => broadcast('job_executed'));
   }
 
   public async start(host?: string, port?: number): Promise<{ host: string; port: number }> {
@@ -158,15 +212,48 @@ export class ControlCenterServer {
     return resolved;
   }
 
+  private tryServeStaticAsset(pathname: string, res: ServerResponse): boolean {
+    const webDist = resolveWebDistDir();
+    if (!webDist) return false;
+
+    if (pathname === '/' || pathname === '/index.html') {
+      const indexPath = path.join(webDist, 'index.html');
+      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-cache' });
+      fs.createReadStream(indexPath).pipe(res);
+      return true;
+    }
+
+    if (pathname.startsWith('/assets/') || /\.(js|css|svg|png|ico|woff2|json)$/.test(pathname)) {
+      const clean = pathname.replace(/^\/+/, '');
+      const full = path.resolve(webDist, clean);
+      if (full.startsWith(webDist + path.sep) && fs.existsSync(full) && fs.statSync(full).isFile()) {
+        const ext = path.extname(full).toLowerCase();
+        res.writeHead(200, {
+          'Content-Type': STATIC_MIME[ext] ?? 'application/octet-stream',
+          'Cache-Control': pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'no-cache',
+        });
+        fs.createReadStream(full).pipe(res);
+        return true;
+      }
+    }
+
+    return false;
+  }
+
   private async handleRequest(req: IncomingMessage, res: ServerResponse): Promise<void> {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const method = req.method ?? 'GET';
 
-    // Root HTML UI (loads login screen if unauthenticated)
-    if (method === 'GET' && url.pathname === '/') {
-      res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-      res.end(renderControlCenterHtml());
-      return;
+    // Serve React SPA or static assets
+    if (method === 'GET' && !url.pathname.startsWith('/api/')) {
+      if (this.tryServeStaticAsset(url.pathname, res)) {
+        return;
+      }
+      if (url.pathname === '/') {
+        res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
+        res.end(renderControlCenterHtml());
+        return;
+      }
     }
 
     // Login endpoint
@@ -180,6 +267,15 @@ export class ControlCenterServer {
       res.writeHead(200, {
         'Content-Type': 'application/json',
         'Set-Cookie': `${COOKIE_NAME}=${this.sessionHash}; HttpOnly; SameSite=Strict; Path=/`,
+      });
+      res.end(JSON.stringify({ ok: true }));
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/logout') {
+      res.writeHead(200, {
+        'Content-Type': 'application/json',
+        'Set-Cookie': `${COOKIE_NAME}=; HttpOnly; SameSite=Strict; Path=/; Max-Age=0`,
       });
       res.end(JSON.stringify({ ok: true }));
       return;
@@ -203,8 +299,25 @@ export class ControlCenterServer {
       return;
     }
 
+    // Web App Visibility Heartbeat for Web <-> Self-Chat Smart Hand-Off
+    if (method === 'POST' && url.pathname === '/api/heartbeat') {
+      const body = await readJsonBody(req);
+      const clientId = String(body['clientId'] ?? 'default').slice(0, 64);
+      const visible = body['visible'] !== false;
+      this.deps.orchestrator.runtimeState.recordWebHeartbeat(clientId, visible);
+      sendJson(res, 200, {
+        ok: true,
+        control: this.deps.orchestrator.runtimeState.getSnapshot(),
+      });
+      return;
+    }
+
+    // Status & Overview
     if (method === 'GET' && url.pathname === '/api/status') {
       const preflight = this.deps.getPreflight();
+      const syncedGroups = this.deps.db.listSyncedGroups();
+      const contacts = this.deps.db.listSyncedContacts();
+      const digest = this.deps.db.getDailyDigestStats();
       sendJson(res, 200, {
         preflight,
         setupSteps: buildSetupGuide(preflight),
@@ -213,10 +326,21 @@ export class ControlCenterServer {
           qrDataUrl: this.deps.transport.getQrDataUrl(),
           ownJid: this.deps.transport.getOwnJid(),
           targetGroupJid: this.deps.transport.getTargetGroupJid(),
+          activeGroupJids: this.deps.transport.getActiveGroupJids?.() ?? [],
         },
         queue: {
           pending: this.deps.orchestrator.queue.size(),
           processing: this.deps.orchestrator.queue.isProcessing(),
+        },
+        control: this.deps.orchestrator.runtimeState.getSnapshot(),
+        digest,
+        counts: {
+          activeGroups: syncedGroups.filter((g) => g.isActive).length,
+          totalGroups: syncedGroups.length,
+          totalContacts: contacts.length,
+          pendingApprovals: this.deps.db.listApprovals('pending', 200).length,
+          overnightPending: this.deps.db.listOvernightItems('pending', 200).length,
+          restrictedUnacked: this.deps.db.listRestrictedAlerts(true, 200).length,
         },
       });
       return;
@@ -229,9 +353,83 @@ export class ControlCenterServer {
       return;
     }
 
+    // Live Sync Groups & Contacts Button!
+    if (method === 'POST' && url.pathname === '/api/sync') {
+      const result = await this.deps.orchestrator.syncDirectoryFromTransport();
+      sendJson(res, 200, {
+        ok: true,
+        syncedAt: result.syncedAt,
+        groupsSynced: result.groups.length,
+        contactsSynced: result.contacts.length,
+        groups: this.deps.db.listSyncedGroups(),
+        contacts: this.deps.db.listSyncedContacts(),
+      });
+      return;
+    }
+
+    // Control Plane (Master Kill Switch, Blackout, Full Auto, Hand-Off, Working Hours, Digest)
+    if (method === 'GET' && url.pathname === '/api/control') {
+      sendJson(res, 200, { control: this.deps.orchestrator.runtimeState.getSnapshot() });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/control') {
+      const body = await readJsonBody(req);
+      const rt = this.deps.orchestrator.runtimeState;
+      if (typeof body['masterPaused'] === 'boolean') rt.setMasterPaused(body['masterPaused']);
+      if (typeof body['strictBlackoutPause'] === 'boolean') rt.setStrictBlackoutPause(body['strictBlackoutPause']);
+      if (typeof body['fullAutoMode'] === 'boolean') rt.setFullAutoMode(body['fullAutoMode']);
+      if (typeof body['debounceMs'] === 'number') rt.setDebounceMs(body['debounceMs']);
+      if (typeof body['ownerTriggerPrefix'] === 'string') rt.setOwnerTriggerPrefix(body['ownerTriggerPrefix']);
+      if (
+        body['controlSurfaceMode'] === 'auto' ||
+        body['controlSurfaceMode'] === 'force_self_chat' ||
+        body['controlSurfaceMode'] === 'web_only'
+      ) {
+        rt.setControlSurfaceMode(body['controlSurfaceMode'] as ControlSurfaceMode);
+      }
+      if (body['workingHours'] && typeof body['workingHours'] === 'object') {
+        const wh = body['workingHours'] as Partial<WorkingHoursSchedule>;
+        const current = rt.getGlobalWorkingHours();
+        rt.setGlobalWorkingHours({
+          enabled: typeof wh.enabled === 'boolean' ? wh.enabled : current.enabled,
+          timezone: typeof wh.timezone === 'string' && wh.timezone.trim() ? wh.timezone.trim() : current.timezone,
+          days: Array.isArray(wh.days) ? wh.days.map(Number) : current.days,
+          startTime: typeof wh.startTime === 'string' ? wh.startTime : current.startTime,
+          endTime: typeof wh.endTime === 'string' ? wh.endTime : current.endTime,
+        });
+      }
+      if (typeof body['dailyDigestEnabled'] === 'boolean' || typeof body['dailyDigestTime'] === 'string') {
+        const cur = rt.getDailyDigestConfig();
+        rt.setDailyDigestConfig(
+          typeof body['dailyDigestEnabled'] === 'boolean' ? body['dailyDigestEnabled'] : cur.enabled,
+          typeof body['dailyDigestTime'] === 'string' ? body['dailyDigestTime'] : cur.time
+        );
+      }
+      const snap = rt.getSnapshot();
+      this.deps.orchestrator.emit('control_updated', snap);
+      sendJson(res, 200, { ok: true, control: snap });
+      return;
+    }
+
+    // Owner Command Chat (@Group, @username 1-time DM, /ask, /status, /pause, /sync...)
+    if (method === 'POST' && url.pathname === '/api/command') {
+      const body = await readJsonBody(req);
+      const text = String(body['text'] ?? '').trim();
+      if (!text) {
+        sendJson(res, 400, { error: 'Command text cannot be empty' });
+        return;
+      }
+      const result = await this.deps.orchestrator.handleOwnerCommand(text, 'web');
+      sendJson(res, 200, result);
+      return;
+    }
+
+    // Groups Directory & Per-Group Config + Chat Export Import
     if (method === 'GET' && url.pathname === '/api/groups') {
-      const groups = await this.deps.transport.listGroups();
-      sendJson(res, 200, { groups });
+      const synced = this.deps.db.listSyncedGroups();
+      const liveGroups = await this.deps.transport.listGroups().catch(() => []);
+      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced });
       return;
     }
 
@@ -245,11 +443,286 @@ export class ControlCenterServer {
       this.deps.config.targetGroupJid = groupJid;
       this.deps.transport.setTargetGroupJid(groupJid);
       this.deps.db.setSetting('target_group_jid', groupJid);
-      this.deps.orchestrator.log('info', 'setup', `Bound Agent Bond to single WhatsApp group: ${groupJid}`);
+      if (!this.deps.db.getSyncedGroup(groupJid)) {
+        this.deps.db.upsertSyncedGroup({ jid: groupJid, subject: groupJid, participantCount: 0, defaultActive: true });
+      } else {
+        this.deps.db.updateGroupConfig(groupJid, { isActive: true });
+      }
+      this.deps.orchestrator.refreshTransportActiveGroups();
+      this.deps.orchestrator.log('info', 'setup', `Bound Agent Bond to WhatsApp group: ${groupJid}`);
       sendJson(res, 200, { ok: true, groupJid });
       return;
     }
 
+    if (method === 'POST' && url.pathname === '/api/groups/config') {
+      const body = await readJsonBody(req);
+      const jid = String(body['jid'] ?? '').trim();
+      if (!jid.endsWith('@g.us')) {
+        sendJson(res, 400, { error: 'Valid group JID is required' });
+        return;
+      }
+      const updated = this.deps.db.updateGroupConfig(jid, {
+        handle: typeof body['handle'] === 'string' ? body['handle'] : undefined,
+        isActive: typeof body['isActive'] === 'boolean' ? body['isActive'] : undefined,
+        isPaused: typeof body['isPaused'] === 'boolean' ? body['isPaused'] : undefined,
+        triggerMode:
+          body['triggerMode'] === 'mention_only' || body['triggerMode'] === 'all_work'
+            ? (body['triggerMode'] as GroupTriggerMode)
+            : undefined,
+        replyToOwnerTriggers:
+          typeof body['replyToOwnerTriggers'] === 'boolean' ? body['replyToOwnerTriggers'] : undefined,
+        toneInstructions: typeof body['toneInstructions'] === 'string' ? body['toneInstructions'] : undefined,
+        replySignature: typeof body['replySignature'] === 'string' ? body['replySignature'] : undefined,
+        enabledSkills: Array.isArray(body['enabledSkills']) ? body['enabledSkills'].map(String) : undefined,
+        workingHoursJson:
+          body['workingHoursJson'] === null || typeof body['workingHoursJson'] === 'string'
+            ? (body['workingHoursJson'] as string | null)
+            : undefined,
+        retentionDays: typeof body['retentionDays'] === 'number' ? body['retentionDays'] : undefined,
+      });
+      if (!updated) {
+        sendJson(res, 404, { error: 'Group not found' });
+        return;
+      }
+      this.deps.orchestrator.refreshTransportActiveGroups();
+      sendJson(res, 200, { ok: true, group: updated });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/groups/import') {
+      const body = await readJsonBody(req);
+      const groupJid = String(body['groupJid'] ?? '').trim();
+      const rawText = String(body['content'] ?? '');
+      const ownerDisplayName =
+        typeof body['ownerDisplayName'] === 'string' ? body['ownerDisplayName'].trim() : undefined;
+      if (!groupJid.endsWith('@g.us') || !rawText.trim()) {
+        sendJson(res, 400, { error: 'groupJid and chat export .txt content are required' });
+        return;
+      }
+      const stats = importWhatsAppChatExport(
+        this.deps.db,
+        groupJid,
+        rawText,
+        ownerDisplayName ? ['You', 'Owner', ownerDisplayName] : ['You', 'Owner']
+      );
+      this.deps.orchestrator.log(
+        'info',
+        'import',
+        `Imported ${stats.imported} WhatsApp chat export messages into ${groupJid}.`
+      );
+      sendJson(res, 200, { ok: true, importedCount: stats.imported, ...stats });
+      return;
+    }
+
+    // Contacts / People Directory (for @username 1-time Outbound DM)
+    if (method === 'GET' && url.pathname === '/api/contacts') {
+      sendJson(res, 200, { contacts: this.deps.db.listSyncedContacts(500) });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/contacts/update') {
+      const body = await readJsonBody(req);
+      const jid = String(body['jid'] ?? '').trim();
+      if (!jid) {
+        sendJson(res, 400, { error: 'Contact jid is required' });
+        return;
+      }
+      const updated = this.deps.db.updateContactMeta(jid, {
+        handle: typeof body['handle'] === 'string' ? body['handle'] : undefined,
+        displayName: typeof body['displayName'] === 'string' ? body['displayName'] : undefined,
+      });
+      if (!updated) {
+        sendJson(res, 404, { error: 'Contact not found' });
+        return;
+      }
+      sendJson(res, 200, { ok: true, contact: updated });
+      return;
+    }
+
+    // 3-Tier Permission Matrix CRUD
+    if (method === 'GET' && url.pathname === '/api/permissions') {
+      const groupParam = url.searchParams.get('groupJid');
+      const rules = groupParam ? this.deps.db.listPermissionRules(groupParam) : this.deps.db.listPermissionRules();
+      sendJson(res, 200, { rules });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/permissions') {
+      const body = await readJsonBody(req);
+      const tier = String(body['tier'] ?? '') as PermissionTier;
+      const ruleType = String(body['ruleType'] ?? '') as PermissionRuleType;
+      const pattern = String(body['pattern'] ?? '').trim();
+      if (!['auto', 'ask_me', 'restricted'].includes(tier) || !['tool', 'skill', 'topic'].includes(ruleType) || !pattern) {
+        sendJson(res, 400, { error: 'Valid tier, ruleType, and pattern are required' });
+        return;
+      }
+      const rule = this.deps.db.addPermissionRule({
+        tier,
+        scopeGroupJid: typeof body['scopeGroupJid'] === 'string' && body['scopeGroupJid'].trim() ? body['scopeGroupJid'].trim() : null,
+        ruleType,
+        pattern,
+        description: typeof body['description'] === 'string' ? body['description'] : '',
+      });
+      sendJson(res, 200, { ok: true, rule });
+      return;
+    }
+
+    const permMatch = /^\/api\/permissions\/(\d+)$/.exec(url.pathname);
+    if (permMatch && method === 'PATCH') {
+      const id = Number(permMatch[1]);
+      const body = await readJsonBody(req);
+      this.deps.db.updatePermissionRule(id, {
+        tier: ['auto', 'ask_me', 'restricted'].includes(String(body['tier']))
+          ? (body['tier'] as PermissionTier)
+          : undefined,
+        pattern: typeof body['pattern'] === 'string' ? body['pattern'] : undefined,
+        description: typeof body['description'] === 'string' ? body['description'] : undefined,
+        enabled: typeof body['enabled'] === 'boolean' ? body['enabled'] : undefined,
+      });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (permMatch && method === 'DELETE') {
+      this.deps.db.deletePermissionRule(Number(permMatch[1]));
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // Persistent Scheduled Jobs CRUD + Run Now
+    if (method === 'GET' && url.pathname === '/api/schedules') {
+      sendJson(res, 200, { jobs: this.deps.db.listScheduledJobs() });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/schedules') {
+      const body = await readJsonBody(req);
+      const name = String(body['name'] ?? '').trim();
+      const groupJid = String(body['groupJid'] ?? '').trim();
+      const cadence = String(body['cadence'] ?? 'daily') as ScheduleCadence;
+      const scheduleExpr = String(body['scheduleExpr'] ?? '09:00').trim();
+      const prompt = String(body['prompt'] ?? '').trim();
+      if (!name || !prompt || !['once', 'daily', 'weekly', 'monthly', 'cron'].includes(cadence)) {
+        sendJson(res, 400, { error: 'name, prompt, and valid cadence are required' });
+        return;
+      }
+      const runAtIso = typeof body['runAtIso'] === 'string' && body['runAtIso'].trim() ? body['runAtIso'].trim() : null;
+      const nextRunAt = computeNextRunAt({ cadence, scheduleExpr, runAtIso });
+      const job = this.deps.db.createScheduledJob({
+        name,
+        groupJid,
+        cadence,
+        scheduleExpr,
+        runAtIso,
+        timezone: typeof body['timezone'] === 'string' ? body['timezone'] : 'Asia/Kolkata',
+        prompt,
+        skillName: typeof body['skillName'] === 'string' && body['skillName'] ? body['skillName'] : null,
+        deliveryMode: body['deliveryMode'] === 'approval_first' ? 'approval_first' : 'direct_send',
+        runDuringSleep: Boolean(body['runDuringSleep']),
+        enabled: body['enabled'] !== false,
+        nextRunAt,
+      });
+      sendJson(res, 200, { ok: true, job });
+      return;
+    }
+
+    const schedRunMatch = /^\/api\/schedules\/(\d+)\/run$/.exec(url.pathname);
+    if (method === 'POST' && schedRunMatch) {
+      const id = Number(schedRunMatch[1]);
+      if (this.deps.scheduler) {
+        const summary = await this.deps.scheduler.runJobNow(id);
+        sendJson(res, 200, { ok: true, summary });
+      } else {
+        const job = this.deps.db.getScheduledJobById(id);
+        if (!job) {
+          sendJson(res, 404, { error: 'Scheduled job not found' });
+          return;
+        }
+        const summary = await this.deps.orchestrator.executeScheduledJob(job);
+        sendJson(res, 200, { ok: true, summary });
+      }
+      return;
+    }
+
+    const schedMatch = /^\/api\/schedules\/(\d+)$/.exec(url.pathname);
+    if (schedMatch && method === 'PATCH') {
+      const id = Number(schedMatch[1]);
+      const body = await readJsonBody(req);
+      const updated = this.deps.db.updateScheduledJob(id, {
+        name: typeof body['name'] === 'string' ? body['name'] : undefined,
+        groupJid: typeof body['groupJid'] === 'string' ? body['groupJid'] : undefined,
+        cadence: ['once', 'daily', 'weekly', 'monthly', 'cron'].includes(String(body['cadence']))
+          ? (body['cadence'] as ScheduleCadence)
+          : undefined,
+        scheduleExpr: typeof body['scheduleExpr'] === 'string' ? body['scheduleExpr'] : undefined,
+        prompt: typeof body['prompt'] === 'string' ? body['prompt'] : undefined,
+        deliveryMode:
+          body['deliveryMode'] === 'direct_send' || body['deliveryMode'] === 'approval_first'
+            ? (body['deliveryMode'] as ScheduleDeliveryMode)
+            : undefined,
+        runDuringSleep: typeof body['runDuringSleep'] === 'boolean' ? body['runDuringSleep'] : undefined,
+        enabled: typeof body['enabled'] === 'boolean' ? body['enabled'] : undefined,
+      });
+      sendJson(res, 200, { ok: true, job: updated });
+      return;
+    }
+
+    if (schedMatch && method === 'DELETE') {
+      this.deps.db.deleteScheduledJob(Number(schedMatch[1]));
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // While You Slept (Overnight Inbox)
+    if (method === 'GET' && url.pathname === '/api/overnight') {
+      const status = url.searchParams.get('status') as 'pending' | 'ran' | 'dismissed' | null;
+      sendJson(res, 200, { items: this.deps.db.listOvernightItems(status ?? undefined, 100) });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/overnight/run-all') {
+      const ranCount = await this.deps.orchestrator.runAllOvernightItems();
+      sendJson(res, 200, { ok: true, ranCount });
+      return;
+    }
+
+    const overnightActMatch = /^\/api\/overnight\/(\d+)\/(run|dismiss)$/.exec(url.pathname);
+    if (method === 'POST' && overnightActMatch) {
+      const id = Number(overnightActMatch[1]);
+      if (overnightActMatch[2] === 'run') {
+        await this.deps.orchestrator.runOvernightItem(id);
+      } else {
+        this.deps.orchestrator.dismissOvernightItem(id);
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // Restricted Alerts, Daily Digest, and 1-Time Outbound DM Audit Log
+    if (method === 'GET' && url.pathname === '/api/restricted') {
+      const onlyUnacked = url.searchParams.get('unacked') === 'true';
+      sendJson(res, 200, { alerts: this.deps.db.listRestrictedAlerts(onlyUnacked, 100) });
+      return;
+    }
+
+    const restrictedAckMatch = /^\/api\/restricted\/(\d+)\/ack$/.exec(url.pathname);
+    if (method === 'POST' && restrictedAckMatch) {
+      this.deps.db.acknowledgeRestrictedAlert(Number(restrictedAckMatch[1]));
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === 'GET' && url.pathname === '/api/digest') {
+      sendJson(res, 200, { digest: this.deps.db.getDailyDigestStats() });
+      return;
+    }
+
+    if (method === 'GET' && url.pathname === '/api/dms') {
+      sendJson(res, 200, { dms: this.deps.db.listOneTimeDmLogs(100) });
+      return;
+    }
+
+    // Approvals
     if (method === 'GET' && url.pathname === '/api/approvals') {
       const statusParam = url.searchParams.get('status') as
         | 'pending'
@@ -279,6 +752,7 @@ export class ControlCenterServer {
       return;
     }
 
+    // Attachments
     const attMatch = /^\/api\/attachments\/(\d+)$/.exec(url.pathname);
     if (method === 'GET' && attMatch) {
       const msg = this.deps.db.getMessageById(Number(attMatch[1]));
@@ -300,15 +774,21 @@ export class ControlCenterServer {
       return;
     }
 
+    // Messages (per-group or default group)
     if (method === 'GET' && url.pathname === '/api/messages') {
       const q = url.searchParams.get('q')?.trim();
-      const groupJid = this.deps.transport.getTargetGroupJid() || this.deps.config.targetGroupJid;
+      const groupJid =
+        url.searchParams.get('groupJid')?.trim() ||
+        this.deps.transport.getTargetGroupJid() ||
+        this.deps.config.targetGroupJid ||
+        this.deps.db.listSyncedGroups(true)[0]?.jid ||
+        '';
       if (q && groupJid) {
-        sendJson(res, 200, { hits: searchGroupHistory(this.deps.db, groupJid, q, 25) });
+        sendJson(res, 200, { hits: searchGroupHistory(this.deps.db, groupJid, q, 25), groupJid });
         return;
       }
-      const messages = groupJid ? this.deps.db.getRecentMessages(groupJid, 50) : [];
-      sendJson(res, 200, { messages });
+      const messages = groupJid ? this.deps.db.getRecentMessages(groupJid, 60) : [];
+      sendJson(res, 200, { messages, groupJid });
       return;
     }
 
@@ -318,10 +798,15 @@ export class ControlCenterServer {
     }
 
     if (method === 'GET' && url.pathname === '/api/documents') {
-      sendJson(res, 200, { documents: this.deps.db.listDocuments(undefined, 200) });
+      const groupJid = url.searchParams.get('groupJid')?.trim();
+      const docs = groupJid
+        ? this.deps.db.listDocumentsByGroup(groupJid, 200)
+        : this.deps.db.listDocuments(undefined, 200);
+      sendJson(res, 200, { documents: docs });
       return;
     }
 
+    // Threshold & legacy rules
     if (method === 'GET' && url.pathname === '/api/rules') {
       sendJson(res, 200, {
         autoApproveMaxAmount: this.deps.config.autoApproveMaxAmount,
@@ -344,10 +829,7 @@ export class ControlCenterServer {
         body['minAutoApproveConfidence'] <= 1
       ) {
         this.deps.config.minAutoApproveConfidence = body['minAutoApproveConfidence'];
-        this.deps.db.setSetting(
-          'min_auto_approve_confidence',
-          String(body['minAutoApproveConfidence'])
-        );
+        this.deps.db.setSetting('min_auto_approve_confidence', String(body['minAutoApproveConfidence']));
       }
       if (typeof body['sensitiveActionPrefixes'] === 'string') {
         const list = body['sensitiveActionPrefixes']
@@ -360,15 +842,13 @@ export class ControlCenterServer {
       if (typeof body['selfChatApprovalsEnabled'] === 'boolean') {
         this.deps.config.selfChatApprovalsEnabled = body['selfChatApprovalsEnabled'];
         this.deps.transport.setSelfChatApprovalsEnabled(body['selfChatApprovalsEnabled']);
-        this.deps.db.setSetting(
-          'self_chat_approvals_enabled',
-          String(body['selfChatApprovalsEnabled'])
-        );
+        this.deps.db.setSetting('self_chat_approvals_enabled', String(body['selfChatApprovalsEnabled']));
       }
       sendJson(res, 200, { ok: true });
       return;
     }
 
+    // MCP & Workspace Memory/Skills Editor
     if (method === 'GET' && url.pathname === '/api/mcp') {
       const livePath = path.join(this.deps.config.agentWorkspaceDir, '.mcp.json');
       const examplePath = path.join(this.deps.config.agentWorkspaceDir, '.mcp.json.example');
@@ -416,6 +896,7 @@ export class ControlCenterServer {
       return;
     }
 
+    // Learning Loop
     if (method === 'GET' && url.pathname === '/api/learning') {
       const assets = discoverWorkspaceAssets(this.deps.config.agentWorkspaceDir);
       sendJson(res, 200, {
@@ -454,9 +935,7 @@ export class ControlCenterServer {
       return;
     }
 
-    const propMatch = /^\/api\/learning\/proposals\/(\d+)\/(accept|dismiss|rollback)$/.exec(
-      url.pathname
-    );
+    const propMatch = /^\/api\/learning\/proposals\/(\d+)\/(accept|dismiss|rollback)$/.exec(url.pathname);
     if (method === 'POST' && propMatch) {
       if (!this.deps.learning) {
         sendJson(res, 501, { error: 'Learning engine not attached' });
@@ -471,6 +950,7 @@ export class ControlCenterServer {
       return;
     }
 
+    // Excel / CSV Exports
     if (method === 'GET' && (url.pathname === '/api/export/xlsx' || url.pathname === '/api/export/csv')) {
       const exported = await exportSpreadsheets(this.deps.db, this.deps.config.dataDir);
       const isXlsx = url.pathname.endsWith('/xlsx');
