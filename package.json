@@ -1,0 +1,38 @@
+{
+  "name": "agent-bond",
+  "version": "1.0.0",
+  "description": "Linux-ready single-group WhatsApp AI work agent powered by Claude Code (Claude Pro), native Skills, 3-layer Memory, local Whisper, and a Private Web Control Center",
+  "type": "module",
+  "engines": {
+    "node": ">=22.13.0"
+  },
+  "scripts": {
+    "dev": "tsx src/index.ts",
+    "start": "node dist/index.js",
+    "build": "tsc",
+    "doctor": "tsx src/index.ts --doctor",
+    "setup": "tsx src/index.ts --setup",
+    "list-groups": "tsx src/index.ts --list-groups",
+    "export": "tsx src/index.ts --export",
+    "simulate": "tsx src/simulation/runSimulation.ts",
+    "test": "vitest run",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@whiskeysockets/baileys": "^6.7.16",
+    "dotenv": "^16.4.7",
+    "exceljs": "^4.4.0",
+    "pino": "^9.6.0",
+    "qrcode": "^1.5.4",
+    "qrcode-terminal": "^0.12.0",
+    "zod": "^3.24.2"
+  },
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "@types/qrcode": "^1.5.5",
+    "@types/qrcode-terminal": "^0.12.2",
+    "tsx": "^4.19.3",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.9"
+  }
+}

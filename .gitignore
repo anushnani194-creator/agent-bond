@@ -1,0 +1,11 @@
+node_modules/
+dist/
+data/
+.env
+*.log
+
+# Never commit live personal/business memory or live MCP secrets
+agent-workspace/memory/*.md
+!agent-workspace/memory/*.example.md
+agent-workspace/.mcp.json
+agent-workspace/.history/
