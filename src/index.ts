@@ -1,49 +1,17 @@
 import path from 'node:path';
 import { ClaudeCodeRunner } from './agent/claudeRunner.js';
+import { CodexRunner } from './agent/codexRunner.js';
 import { AgentOrchestrator } from './agent/orchestrator.js';
 import { ensureWorkspaceInitialized, loadConfig } from './config.js';
-import { MultiProviderBrain } from './control/providerAdapter.js';
+import { ProviderBrain } from './control/providerAdapter.js';
 import { RuntimeControlPlane } from './control/runtimeState.js';
 import { exportSpreadsheets } from './export/spreadsheet.js';
-import { LearningEngine } from './learning/reflector.js';
 import { runPreflight } from './preflight/detector.js';
 import { formatPreflightCli, runGuidedCliSetup } from './preflight/setupFlow.js';
 import { BondScheduler } from './scheduler/scheduler.js';
 import { BondDatabase } from './storage/db.js';
 import { ControlCenterServer } from './web/server.js';
 import { BaileysGateway, type DirectorySyncResult, type SyncedContactDirectoryItem } from './whatsapp/gateway.js';
-import { SELF_CHAT_BOT_PREFIX } from './whatsapp/selfChatBridge.js';
-
-function applyPersistedSettings(
-  config: ReturnType<typeof loadConfig>,
-  db: BondDatabase
-): void {
-  const savedGroup = db.getSetting('target_group_jid');
-  if (savedGroup) config.targetGroupJid = savedGroup;
-
-  const savedMax = db.getSetting('auto_approve_max_amount');
-  if (savedMax && Number.isFinite(Number(savedMax))) {
-    config.autoApproveMaxAmount = Number(savedMax);
-  }
-
-  const savedConf = db.getSetting('min_auto_approve_confidence');
-  if (savedConf && Number.isFinite(Number(savedConf))) {
-    config.minAutoApproveConfidence = Number(savedConf);
-  }
-
-  const savedSensitive = db.getSetting('sensitive_action_prefixes');
-  if (savedSensitive !== null) {
-    config.sensitiveActionPrefixes = savedSensitive
-      .split(',')
-      .map((s) => s.trim().toLowerCase())
-      .filter(Boolean);
-  }
-
-  const savedSelfChat = db.getSetting('self_chat_approvals_enabled');
-  if (savedSelfChat !== null) {
-    config.selfChatApprovalsEnabled = savedSelfChat === 'true';
-  }
-}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -63,7 +31,6 @@ async function main(): Promise<void> {
 
   const dbPath = path.join(config.dataDir, 'agent-bond.db');
   const db = new BondDatabase(dbPath);
-  applyPersistedSettings(config, db);
 
   if (args.includes('--export')) {
     const res = await exportSpreadsheets(db, config.dataDir);
@@ -97,18 +64,23 @@ async function main(): Promise<void> {
   console.log(formatPreflightCli(preflight));
 
   const runtimeState = new RuntimeControlPlane(db);
-  const primaryClaude = new ClaudeCodeRunner(config);
-  const brain = new MultiProviderBrain(
+  // The brain is a signed-in CLI. Which one (and its model) is chosen on the Agent page.
+  const brain = new ProviderBrain(
     {
-      id: 'claude-pro',
-      label: 'Claude Code CLI (Claude Pro)',
-      run: (ctx) => primaryClaude.run(ctx),
+      claude: new ClaudeCodeRunner(
+        config,
+        () => runtimeState.getModel('claude'),
+        () => preflight.claude.binaryPath ?? (config.claudeBin || 'claude')
+      ),
+      codex: new CodexRunner(
+        config,
+        () => runtimeState.getModel('codex'),
+        () => preflight.codex?.binaryPath ?? (config.codexBin || 'codex')
+      ),
     },
-    runtimeState
+    runtimeState,
+    ({ from, to }) => orchestrator.log('warn', 'agent', `${from} hit its usage limit — ${to} is answering for now.`)
   );
-
-  const learning = new LearningEngine(config, db);
-  let schedulerRef: BondScheduler | null = null;
 
   const orchestrator = new AgentOrchestrator({
     config,
@@ -116,16 +88,11 @@ async function main(): Promise<void> {
     transport: gateway,
     brain,
     runtimeState,
-    onRunScheduledJob: async (jobId) => {
-      if (!schedulerRef) throw new Error('Scheduler not initialized');
-      return schedulerRef.runJobNow(jobId);
-    },
     getTranscriberOptions: () => ({
       ffmpegBin: preflight.ffmpeg.binaryPath,
       whisperBin: preflight.whisper.binaryPath,
       whisperModel: config.whisperModel,
     }),
-    getClaudeBin: () => preflight.claude.binaryPath ?? config.claudeBin ?? 'claude',
     onDataChanged: async () => {
       await exportSpreadsheets(db, config.dataDir).catch(() => {});
     },
@@ -133,16 +100,7 @@ async function main(): Promise<void> {
 
   const scheduler = new BondScheduler(db, runtimeState, {
     executeScheduledJob: (job) => orchestrator.executeScheduledJob(job),
-    sendDailyDigest: async (summaryText) => {
-      await orchestrator.notifyOwner(`${SELF_CHAT_BOT_PREFIX} ${summaryText}`);
-    },
-    sendApprovalReminder: async (approvalId, senderName) => {
-      await orchestrator.notifyOwner(
-        `${SELF_CHAT_BOT_PREFIX} Gentle reminder: Approval #${approvalId} (from ${senderName}) has been waiting 24h. Reply "ok ${approvalId}" or review in the Web App.`
-      );
-    },
   });
-  schedulerRef = scheduler;
 
   // Load any previously activated groups into gateway allowlist on startup
   orchestrator.refreshTransportActiveGroups();
@@ -151,41 +109,65 @@ async function main(): Promise<void> {
     void orchestrator.handleRoutedMessage(route, message);
   });
 
+  // Live single-group refreshes and newly joined groups pushed by the gateway.
   gateway.on('directory_synced', (result: DirectorySyncResult) => {
-    orchestrator.persistDirectorySyncResult(result);
+    void orchestrator.persistDirectorySyncResult(result).catch((err) => {
+      orchestrator.log('error', 'sync', `Saving directory update failed: ${String(err)}`);
+    });
   });
 
+  // WhatsApp can push thousands of contacts right after connecting: save them in
+  // chunked transactions (quietly) instead of one blocking write per contact.
   gateway.on('contacts_updated', (contacts: SyncedContactDirectoryItem[]) => {
-    for (const c of contacts) {
-      db.upsertSyncedContact({
-        jid: c.jid,
-        phone: c.phone ?? undefined,
-        displayName: c.displayName,
-        groupJid: c.groupJid ?? undefined,
+    void orchestrator
+      .persistDirectorySyncResult({ groups: [], contacts, syncedAt: new Date().toISOString() }, { quiet: true })
+      .catch((err) => {
+        orchestrator.log('error', 'sync', `Saving contacts failed: ${String(err)}`);
       });
-    }
   });
 
   gateway.on('connected', ({ ownJids }: { ownJids: string[] }) => {
     orchestrator.log('info', 'whatsapp', `Connected to WhatsApp (${ownJids[0] ?? 'linked'}).`);
+    // Full sync only when the directory is empty or older than 6h — never on every reconnect.
+    void orchestrator
+      .autoSyncDirectoryIfStale()
+      .catch((err) => orchestrator.log('warn', 'sync', `Auto-sync failed: ${String(err)}`));
   });
+
+  gateway.on(
+    'disconnected',
+    (info: { code: number | null; reason: string; willRetry: boolean; attempt?: number; delayMs?: number }) => {
+      const retry = info.willRetry
+        ? ` Retrying in ${Math.round((info.delayMs ?? 0) / 1000)}s (attempt ${info.attempt ?? 1}).`
+        : ' Not retrying automatically.';
+      orchestrator.log(
+        info.willRetry ? 'warn' : 'error',
+        'whatsapp',
+        `WhatsApp disconnected: ${info.reason}${info.code ? ` [${info.code}]` : ''}.${retry}`,
+        info
+      );
+    }
+  );
+
+  // Event-loop watchdog: a blocked loop silently kills the WhatsApp keep-alive, so surface it.
+  let lastTick = Date.now();
+  const loopWatchdog = setInterval(() => {
+    const now = Date.now();
+    const lag = now - lastTick - 1000;
+    lastTick = now;
+    if (lag > 5000) {
+      orchestrator.log('warn', 'system', `Event loop was blocked for ${(lag / 1000).toFixed(1)}s (WhatsApp keep-alive at risk).`);
+    }
+  }, 1000);
+  loopWatchdog.unref();
 
   gateway.on('logged_out', () => {
     orchestrator.log(
       'error',
       'whatsapp',
-      'WhatsApp session logged out. Delete data/auth and scan a fresh QR in Records & System.'
+      'WhatsApp logged out. Open the Agent page and choose "Link a different phone" to scan a new QR code.'
     );
   });
-
-  // Periodic per-group retention pruning (every 6 hours)
-  const retentionTimer = setInterval(() => {
-    for (const g of db.listSyncedGroups()) {
-      if (g.retentionDays > 0) {
-        db.pruneOldGroupMessages(g.jid, g.retentionDays);
-      }
-    }
-  }, 6 * 60 * 60 * 1000);
 
   const webServer = new ControlCenterServer({
     config,
@@ -196,7 +178,6 @@ async function main(): Promise<void> {
     setPreflight: (r) => {
       preflight = r;
     },
-    learning,
     scheduler,
   });
 
@@ -208,11 +189,21 @@ async function main(): Promise<void> {
     console.log('No WhatsApp groups activated yet — open the Web UI, scan QR, and click Activate on your work groups.');
   }
 
-  await gateway.start({ printTerminalQr: true });
+  // The Owner can switch the WhatsApp connection off from the Agent page; respect that across restarts.
+  if (db.getSetting('whatsapp_enabled') === 'false') {
+    console.log('WhatsApp is switched off in the Agent page — not connecting.');
+  } else {
+    await gateway.start({ printTerminalQr: true });
+  }
 
   const shutdown = async (signal: string) => {
     console.log(`\nReceived ${signal}, shutting down Agent Bond cleanly...`);
-    clearInterval(retentionTimer);
+    // Never hang on shutdown (a stuck socket must not keep a zombie WhatsApp session alive).
+    setTimeout(() => {
+      console.error('Shutdown took too long, forcing exit.');
+      process.exit(1);
+    }, 8000).unref();
+    clearInterval(loopWatchdog);
     scheduler.stop();
     await gateway.stop();
     await webServer.stop();

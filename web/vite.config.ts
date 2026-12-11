@@ -10,7 +10,7 @@ export default defineConfig({
   root: __dirname,
   plugins: [react(), tailwindcss()],
   build: {
-    outDir: path.resolve(__dirname, '../dist/web'),
+    outDir: path.resolve(__dirname, '../dist/ui'),
     emptyOutDir: true,
     sourcemap: false,
   },

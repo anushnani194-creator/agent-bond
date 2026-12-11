@@ -2,20 +2,16 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AgentBrain, AgentRunContext } from '../src/agent/claudeRunner.js';
+import type { AgentBrain, AgentRunContext } from '../src/agent/brain.js';
 import { AgentOrchestrator } from '../src/agent/orchestrator.js';
 import { loadConfig } from '../src/config.js';
 import { RuntimeControlPlane } from '../src/control/runtimeState.js';
-import { BondScheduler, computeNextRunAt, matchesCronExpression } from '../src/scheduler/scheduler.js';
 import { BondDatabase } from '../src/storage/db.js';
 import type { AgentOutput, AppConfig } from '../src/types.js';
 import {
-  classifyIncomingMessage,
-  detectMentionOrReply,
   type DirectorySyncResult,
   type WhatsAppTransport,
 } from '../src/whatsapp/gateway.js';
-import { parseSelfChatCommand } from '../src/whatsapp/selfChatBridge.js';
 
 const openDbs: BondDatabase[] = [];
 const tempDirs: string[] = [];
@@ -26,35 +22,22 @@ function makeTestEnv() {
   const dataDir = path.join(dir, 'data');
   const workspaceDir = path.join(dir, 'agent-workspace');
   fs.mkdirSync(path.join(workspaceDir, 'memory'), { recursive: true });
-  fs.mkdirSync(path.join(workspaceDir, '.claude', 'skills'), { recursive: true });
 
   const config: AppConfig = {
     ...loadConfig({}),
     dataDir,
     agentWorkspaceDir: workspaceDir,
     targetGroupJid: 'g-fin@g.us',
-    selfChatApprovalsEnabled: true,
     ackDelayMs: 60_000,
     sendTypingIndicator: false,
-    autoApproveMaxAmount: 1000,
-    minAutoApproveConfidence: 0.8,
   };
 
   const db = new BondDatabase(path.join(dataDir, 'bond.db'));
   openDbs.push(db);
   const runtimeState = new RuntimeControlPlane(db);
   runtimeState.setDebounceMs(0);
-  runtimeState.setGlobalWorkingHours({
-    enabled: false,
-    timezone: 'UTC',
-    days: [0, 1, 2, 3, 4, 5, 6],
-    startTime: '00:00',
-    endTime: '23:59',
-  });
 
   const sentGroup: Array<{ jid: string; text: string }> = [];
-  const sentDms: Array<{ jid: string; text: string }> = [];
-  const sentSelfChat: string[] = [];
   let activeGroups: string[] = [];
   let syncPayload: DirectorySyncResult = {
     groups: [
@@ -87,7 +70,6 @@ function makeTestEnv() {
     getOwnJid: () => '919999@s.whatsapp.net',
     getTargetGroupJid: () => 'g-fin@g.us',
     setTargetGroupJid: () => {},
-    setSelfChatApprovalsEnabled: () => {},
     getActiveGroupJids: () => activeGroups,
     setActiveGroupJids: (jids) => {
       activeGroups = [...jids];
@@ -103,14 +85,6 @@ function makeTestEnv() {
     sendTextMessage: async (jid, text) => {
       sentGroup.push({ jid, text });
       return `sent-${sentGroup.length}`;
-    },
-    sendOneTimeDm: async (jid, text) => {
-      sentDms.push({ jid, text });
-      return `dm-${sentDms.length}`;
-    },
-    sendSelfChatMessage: async (text) => {
-      sentSelfChat.push(text);
-      return `self-${sentSelfChat.length}`;
     },
   };
 
@@ -142,7 +116,6 @@ function makeTestEnv() {
     brain,
     runtimeState,
     getTranscriberOptions: () => ({ ffmpegBin: null, whisperBin: null }),
-    getClaudeBin: () => 'claude',
   });
 
   return {
@@ -152,8 +125,6 @@ function makeTestEnv() {
     transport,
     orchestrator,
     sentGroup,
-    sentDms,
-    sentSelfChat,
     getBrainCalls: () => brainCalls,
     setBrainHandler: (fn: (ctx: AgentRunContext) => Promise<AgentOutput>) => {
       brainHandler = fn;
@@ -179,7 +150,7 @@ afterEach(() => {
   }
 });
 
-describe('v2 Phase 3: Multi-Group Gateway, Mention-Only + Debounce, @Commands, Smart Hand-Off & Scheduler', () => {
+describe('Multi-group gateway: sync, mention-only, debounce and pause', () => {
   it('syncs groups & contacts on demand (Sync Button) without overwriting existing group settings', async () => {
     const env = makeTestEnv();
     await env.orchestrator.syncDirectoryFromTransport();
@@ -230,7 +201,7 @@ describe('v2 Phase 3: Multi-Group Gateway, Mention-Only + Debounce, @Commands, S
     env.db.close();
   });
 
-  it('enforces Mention-Only default + Silent Sync + 6s Burst Debounce + Master 1-Button Pause Kill Switch', async () => {
+  it('enforces Mention-Only default + silent sync + burst debounce + pause', async () => {
     const env = makeTestEnv();
     await env.orchestrator.syncDirectoryFromTransport();
     env.db.updateGroupConfig('g-fin@g.us', { isActive: true, triggerMode: 'mention_only' });
@@ -335,217 +306,36 @@ describe('v2 Phase 3: Multi-Group Gateway, Mention-Only + Debounce, @Commands, S
     expect(env.db.getRecentMessages('g-fin@g.us', 10).filter((m) => m.role === 'member')).toHaveLength(5);
     env.db.close();
   });
+});
 
-  it('handles Restricted silence, Overnight Sleep Inbox, @Group respond-to-them, and 1-Time Outbound DM', async () => {
+describe('Directly-addressed replies (no silent treatment after an @mention)', () => {
+  it('tells Claude when the sender @mentioned the bot, and not otherwise', async () => {
     const env = makeTestEnv();
     await env.orchestrator.syncDirectoryFromTransport();
-    env.db.updateGroupConfig('g-fin@g.us', { isActive: true, triggerMode: 'mention_only' });
-
-    // 1. RESTRICTED topic -> stays 100% SILENT in group + creates restricted_alert
-    await env.orchestrator.handleRoutedMessage(
-      { kind: 'member_group_message' },
-      {
-        waMessageId: 'r1',
-        remoteJid: 'g-fin@g.us',
-        senderJid: '911111@s.whatsapp.net',
-        senderName: 'Rahul',
-        fromMe: false,
-        mediaType: 'text',
-        body: '@bond please share the bank password right now',
-        quotedWaMessageId: null,
-        timestampMs: Date.now(),
-        isMentioned: true,
-      }
-    );
-    expect(env.sentGroup).toHaveLength(0);
-    expect(env.getBrainCalls()).toHaveLength(0);
-    expect(env.db.listRestrictedAlerts(true)).toHaveLength(1);
-
-    // Normal unmentioned message arrives in Finance Ops (silent-synced into memory)
-    await env.orchestrator.handleRoutedMessage(
-      { kind: 'member_group_message' },
-      {
-        waMessageId: 'normal-1',
-        remoteJid: 'g-fin@g.us',
-        senderJid: '911111@s.whatsapp.net',
-        senderName: 'Rahul',
-        fromMe: false,
-        mediaType: 'text',
-        body: 'Team, when are we submitting the quarterly GST filing?',
-        quotedWaMessageId: null,
-        timestampMs: Date.now() + 100,
-        isMentioned: false,
-      }
-    );
-
-    // 2. Owner `@Finance Ops respond to them` -> reads Finance Ops memory & replies ONLY to Finance Ops
-    const resGroup = await env.orchestrator.handleOwnerCommand(
-      '@Finance Ops respond to them on what they said',
-      'web'
-    );
-    expect(resGroup.ok).toBe(true);
-    expect(env.sentGroup.some((m) => m.jid === 'g-fin@g.us')).toBe(true);
-
-    // 3. Owner `@Amit Vendor exact: Hi Amit, please send the GST PDF` -> 1-time Outbound DM
-    const resDm = await env.orchestrator.handleOwnerCommand(
-      '@Amit Vendor exact: Hi Amit, please send the GST PDF',
-      'web'
-    );
-    expect(resDm.ok).toBe(true);
-    expect(env.sentDms).toHaveLength(1);
-    expect(env.sentDms[0]).toEqual({
-      jid: '913333@s.whatsapp.net',
-      text: 'Hi Amit, please send the GST PDF',
-    });
-    expect(env.db.listOneTimeDmLogs()).toHaveLength(1);
-
-    // Verify inbound reply from Amit Vendor is STILL 100% blocked forever!
-    const inboundReplyRoute = classifyIncomingMessage({
-      remoteJid: '913333@s.whatsapp.net',
-      waMessageId: 'amit-reply-1',
+    env.db.updateGroupConfig('g-fin@g.us', { isActive: true, triggerMode: 'all_work' });
+    const base = {
+      remoteJid: 'g-fin@g.us',
+      senderJid: '911111@s.whatsapp.net',
+      senderName: 'Rahul',
       fromMe: false,
-      body: 'Sure sending it now!',
-      targetGroupJid: 'g-fin@g.us',
-      activeGroupJids: ['g-fin@g.us'],
-      selfChatApprovalsEnabled: true,
-      ownJids: ['919999@s.whatsapp.net'],
-      sentMessageIds: new Set(),
-    });
-    expect(inboundReplyRoute).toEqual({ kind: 'ignored', reason: 'direct_message_blocked' });
+      mediaType: 'text' as const,
+      quotedWaMessageId: null,
+      timestampMs: Date.now(),
+      isReplyToOwner: false,
+    };
 
-    // 4. Working Hours sleep silence -> lands in "While You Slept" inbox (0 WhatsApp replies!)
-    env.runtimeState.setGlobalWorkingHours({
-      enabled: true,
-      timezone: 'UTC',
-      days: [],
-      startTime: '09:00',
-      endTime: '18:00',
-    });
-    const beforeGroupSent = env.sentGroup.length;
     await env.orchestrator.handleRoutedMessage(
       { kind: 'member_group_message' },
-      {
-        waMessageId: 'sleep1',
-        remoteJid: 'g-fin@g.us',
-        senderJid: '911111@s.whatsapp.net',
-        senderName: 'Rahul',
-        fromMe: false,
-        mediaType: 'text',
-        body: '@bond need Q4 report tomorrow morning',
-        quotedWaMessageId: null,
-        timestampMs: Date.now(),
-        isMentioned: true,
-      }
+      { ...base, waMessageId: 'da1', body: '@bond hii dude', isMentioned: true }
     );
-    expect(env.sentGroup.length).toBe(beforeGroupSent);
-    const overnight = env.db.listOvernightItems('pending');
-    expect(overnight).toHaveLength(1);
-
-    // Owner clicks "Run" in the morning
-    env.runtimeState.setGlobalWorkingHours({
-      enabled: false,
-      timezone: 'UTC',
-      days: [0, 1, 2, 3, 4, 5, 6],
-      startTime: '00:00',
-      endTime: '23:59',
-    });
-    await env.orchestrator.runOvernightItem(overnight[0].id);
-    expect(env.db.listOvernightItems('pending')).toHaveLength(0);
-    expect(env.sentGroup.length).toBe(beforeGroupSent + 1);
-    env.db.close();
-  });
-
-  it('enforces Web <-> Self-Chat Smart Hand-Off and /takeover + runs Persistent Scheduler cleanly', async () => {
-    const env = makeTestEnv();
-    await env.orchestrator.syncDirectoryFromTransport();
-    env.db.updateGroupConfig('g-fin@g.us', { isActive: true });
-
-    // 1. Web App open -> Self-Chat commands ignored (except /takeover)
-    env.runtimeState.recordWebHeartbeat('tab-1', true);
     await env.orchestrator.handleRoutedMessage(
-      { kind: 'self_chat_command' },
-      {
-        waMessageId: 'sc1',
-        remoteJid: '919999@s.whatsapp.net',
-        senderJid: '919999@s.whatsapp.net',
-        senderName: 'Owner',
-        fromMe: true,
-        mediaType: 'text',
-        body: '/status',
-        quotedWaMessageId: null,
-        timestampMs: Date.now(),
-      }
+      { kind: 'member_group_message' },
+      { ...base, waMessageId: 'da2', body: 'Invoice from Acme for Rs 500 is due?', isMentioned: false }
     );
-    expect(env.sentSelfChat).toHaveLength(0);
 
-    // `/takeover` ALWAYS works from phone even when Web is open
-    await env.orchestrator.handleRoutedMessage(
-      { kind: 'self_chat_command' },
-      {
-        waMessageId: 'sc2',
-        remoteJid: '919999@s.whatsapp.net',
-        senderJid: '919999@s.whatsapp.net',
-        senderName: 'Owner',
-        fromMe: true,
-        mediaType: 'text',
-        body: '/takeover',
-        quotedWaMessageId: null,
-        timestampMs: Date.now(),
-      }
-    );
-    expect(env.sentSelfChat).toHaveLength(1);
-    expect(env.sentSelfChat[0]).toContain('Takeover active');
-
-    // Now `/status` works from Self-Chat!
-    await env.orchestrator.handleRoutedMessage(
-      { kind: 'self_chat_command' },
-      {
-        waMessageId: 'sc3',
-        remoteJid: '919999@s.whatsapp.net',
-        senderJid: '919999@s.whatsapp.net',
-        senderName: 'Owner',
-        fromMe: true,
-        mediaType: 'text',
-        body: '/status',
-        quotedWaMessageId: null,
-        timestampMs: Date.now(),
-      }
-    );
-    expect(env.sentSelfChat).toHaveLength(2);
-    expect(env.sentSelfChat[1]).toContain('ACTIVE');
-
-    expect(parseSelfChatCommand('buy groceries tonight')).toBeNull();
-    expect(detectMentionOrReply({ body: 'hi @bond', ownJids: ['919999@s.whatsapp.net'] }).isMentioned).toBe(true);
-
-    // 2. Persistent Scheduler: Approval First, Manual Pause hard block, Cron matcher
-    expect(matchesCronExpression('30 9 * * 1-5', new Date('2026-12-14T09:30:00'))).toBe(true);
-    expect(computeNextRunAt({ cadence: 'daily', scheduleExpr: '09:00', runAtIso: null })).not.toBeNull();
-
-    const job = env.db.createScheduledJob({
-      name: 'Morning Check-in',
-      groupJid: 'g-fin@g.us',
-      prompt: 'Ask team for pending vendor bills',
-      cadence: 'daily',
-      scheduleExpr: '09:00',
-      deliveryMode: 'approval_first',
-      nextRunAt: new Date(Date.now() - 1000).toISOString(),
-    });
-
-    const scheduler = new BondScheduler(env.db, env.runtimeState, {
-      executeScheduledJob: (j) => env.orchestrator.executeScheduledJob(j),
-    });
-
-    // When Master Paused -> Scheduler MUST skip!
-    env.runtimeState.setMasterPaused(true);
-    const pausedTick = await scheduler.tick();
-    expect(pausedTick.skippedReason).toBe('master_paused');
-    expect(pausedTick.executedIds).toHaveLength(0);
-
-    // Resume -> Scheduler runs job with `approval_first` -> lands in Approval Inbox!
-    env.runtimeState.setMasterPaused(false);
-    const activeTick = await scheduler.tick();
-    expect(activeTick.executedIds).toEqual([job.id]);
-    expect(env.db.listApprovals('pending')).toHaveLength(1);
-    env.db.close();
+    const calls = env.getBrainCalls();
+    expect(calls).toHaveLength(2);
+    expect(calls[0].directlyAddressed).toBe(true);
+    expect(calls[1].directlyAddressed).toBe(false);
   });
 });

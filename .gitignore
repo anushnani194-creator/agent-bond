@@ -4,8 +4,10 @@ data/
 .env
 *.log
 
-# Never commit live personal/business memory or live MCP secrets
+# Never commit live personal/business memory or the Owner's own tool permissions
 agent-workspace/memory/*.md
 !agent-workspace/memory/*.example.md
+agent-workspace/.claude/settings.json
+agent-workspace/.claude/settings.local.json
 agent-workspace/.mcp.json
 agent-workspace/.history/

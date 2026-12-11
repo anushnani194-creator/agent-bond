@@ -3,35 +3,17 @@ import fs from 'node:fs';
 import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import type { AgentOrchestrator } from '../agent/orchestrator.js';
-import { discoverWorkspaceAssets } from '../agent/claudeRunner.js';
-import { importWhatsAppChatExport } from '../control/chatImport.js';
+import { OWNER_PREVIEW_REASON, type AgentOrchestrator } from '../agent/orchestrator.js';
+import { describeTool, disallowTool, listAllowedTools } from '../agent/agentSettings.js';
+import { listWorkspaceSkills } from '../agent/brain.js';
+import { listClaudeConnectors, type ConnectorInfo } from '../agent/connectors.js';
 import { exportSpreadsheets } from '../export/spreadsheet.js';
 import { runPreflight } from '../preflight/detector.js';
 import { buildSetupGuide } from '../preflight/setupFlow.js';
 import { computeNextRunAt, type BondScheduler } from '../scheduler/scheduler.js';
-import type { BondDatabase } from '../storage/db.js';
-import { searchGroupHistory } from '../storage/historySearch.js';
-import type {
-  AppConfig,
-  ControlSurfaceMode,
-  GroupTriggerMode,
-  PermissionRuleType,
-  PermissionTier,
-  PreflightReport,
-  ScheduleCadence,
-  ScheduleDeliveryMode,
-  WorkingHoursSchedule,
-} from '../types.js';
+import type { BondDatabase, PermissionRequestRecord } from '../storage/db.js';
+import type { AppConfig, GroupTriggerMode, PreflightReport, ScheduleCadence, ScheduleDeliveryMode } from '../types.js';
 import type { WhatsAppTransport } from '../whatsapp/gateway.js';
-import { renderControlCenterHtml } from './ui.js';
-
-export interface LearningController {
-  runReflection(): Promise<{ created: number }>;
-  acceptProposal(id: number): Promise<void>;
-  dismissProposal(id: number): Promise<void>;
-  rollbackProposal(id: number): Promise<void>;
-}
 
 export interface WebServerDeps {
   config: AppConfig;
@@ -40,7 +22,6 @@ export interface WebServerDeps {
   orchestrator: AgentOrchestrator;
   getPreflight: () => PreflightReport;
   setPreflight: (report: PreflightReport) => void;
-  learning?: LearningController;
   scheduler?: BondScheduler;
 }
 
@@ -102,9 +83,9 @@ function sendJson(res: ServerResponse, status: number, payload: unknown): void {
 
 function resolveWebDistDir(): string | null {
   const candidates = [
-    path.resolve(process.cwd(), 'dist', 'web'),
-    path.resolve(__dirname, '..', 'web'),
-    path.resolve(__dirname, '..', '..', 'dist', 'web'),
+    path.resolve(process.cwd(), 'dist', 'ui'),
+    path.resolve(__dirname, '..', 'ui'),
+    path.resolve(__dirname, '..', '..', 'dist', 'ui'),
   ];
   for (const dir of candidates) {
     if (fs.existsSync(path.join(dir, 'index.html'))) {
@@ -117,6 +98,7 @@ function resolveWebDistDir(): string | null {
 export class ControlCenterServer {
   private server: http.Server | null = null;
   private readonly sseClients = new Set<ServerResponse>();
+  private ssePingTimer: NodeJS.Timeout | null = null;
   private readonly sessionHash: string;
 
   constructor(private readonly deps: WebServerDeps) {
@@ -139,16 +121,24 @@ export class ControlCenterServer {
       'message_recorded',
       'directory_synced',
       'control_updated',
-      'overnight_created',
-      'overnight_updated',
-      'restricted_alert',
-      'one_time_dm_sent',
       'task_completed',
+      'permission_created',
+      'permission_updated',
+      'preview_created',
+      'owner_chat',
     ];
     for (const ev of events) {
       deps.orchestrator.on(ev, () => broadcast(ev));
     }
     deps.scheduler?.on('job_executed', () => broadcast('job_executed'));
+
+    // Push WhatsApp connection changes straight to the browser so the badge is never stale.
+    const transportEvents = deps.transport as unknown as {
+      on?: (event: string, listener: (...args: unknown[]) => void) => unknown;
+    };
+    if (typeof transportEvents.on === 'function') {
+      transportEvents.on.call(deps.transport, 'status', () => broadcast('wa_status'));
+    }
   }
 
   public async start(host?: string, port?: number): Promise<{ host: string; port: number }> {
@@ -170,15 +160,30 @@ export class ControlCenterServer {
     return { host: bindHost, port: actualPort };
   }
 
+  /** SSE comment pings keep idle streams from being dropped by proxies/browsers. */
+  private ensureSsePing(): void {
+    if (this.ssePingTimer) return;
+    this.ssePingTimer = setInterval(() => {
+      for (const client of this.sseClients) client.write(': ping\n\n');
+    }, 25_000);
+    this.ssePingTimer.unref();
+  }
+
   public async stop(): Promise<void> {
+    if (this.ssePingTimer) clearInterval(this.ssePingTimer);
+    this.ssePingTimer = null;
     for (const client of this.sseClients) {
       client.end();
     }
     this.sseClients.clear();
     if (!this.server) return;
-    await new Promise<void>((resolve, reject) => {
-      this.server!.close((err) => (err ? reject(err) : resolve()));
+    const server = this.server;
+    const closed = new Promise<void>((resolve, reject) => {
+      server.close((err) => (err ? reject(err) : resolve()));
     });
+    // Open browser tabs hold keep-alive sockets; without this, close() never resolves.
+    server.closeAllConnections();
+    await closed;
     this.server = null;
   }
 
@@ -195,14 +200,57 @@ export class ControlCenterServer {
     return false;
   }
 
+  /** Permission request + human labels for the UI. */
+  private describePermission(p: PermissionRequestRecord) {
+    const group = p.groupJid ? this.deps.db.getSyncedGroup(p.groupJid) : null;
+    const message = p.messageId ? this.deps.db.getMessageById(p.messageId) : null;
+    return {
+      ...p,
+      groupSubject: group?.subject ?? null,
+      messageBody: message?.role === 'member' ? message.body : null,
+      senderName: message?.role === 'member' ? message.senderName : null,
+      tools: p.tools.map((t) => ({ ...t, label: describeTool(t.tool) })),
+    };
+  }
+
+  private connectorsCache: { at: number; items: ConnectorInfo[]; error: string | null } | null = null;
+  private connectorsInFlight: Promise<void> | null = null;
+
+  /** `claude mcp list` health-checks every connector (~10s), so it is cached and refreshed in the background. */
+  private async getConnectors(
+    refresh: boolean
+  ): Promise<{ checking: boolean; checkedAt: string | null; items: ConnectorInfo[]; error: string | null }> {
+    const stale = !this.connectorsCache || Date.now() - this.connectorsCache.at > 10 * 60_000;
+    if ((refresh || stale) && !this.connectorsInFlight) {
+      const bin = this.deps.getPreflight().claude.binaryPath ?? (this.deps.config.claudeBin || 'claude');
+      this.connectorsInFlight = listClaudeConnectors(bin, this.deps.config.agentWorkspaceDir)
+        .then((items) => {
+          this.connectorsCache = { at: Date.now(), items, error: null };
+        })
+        .catch((err) => {
+          this.connectorsCache = {
+            at: Date.now(),
+            items: this.connectorsCache?.items ?? [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        })
+        .finally(() => {
+          this.connectorsInFlight = null;
+        });
+    }
+    return {
+      checking: this.connectorsInFlight !== null,
+      checkedAt: this.connectorsCache ? new Date(this.connectorsCache.at).toISOString() : null,
+      items: this.connectorsCache?.items ?? [],
+      error: this.connectorsCache?.error ?? null,
+    };
+  }
+
   private resolveSafeWorkspacePath(relPath: string): string {
     const clean = relPath.replace(/\\/g, '/').replace(/^\/+/, '');
-    const allowed =
-      (clean.startsWith('memory/') && clean.endsWith('.md')) ||
-      (clean.startsWith('.claude/skills/') && clean.endsWith('/SKILL.md')) ||
-      clean === 'CLAUDE.md';
+    const allowed = clean === 'AGENTS.md' || (clean.startsWith('memory/') && clean.endsWith('.md') && !clean.includes('..'));
     if (!allowed) {
-      throw new Error('Path outside allowed memory/skills workspace');
+      throw new Error('Only AGENTS.md and memory notes can be edited here');
     }
     const resolved = path.resolve(this.deps.config.agentWorkspaceDir, clean);
     const root = path.resolve(this.deps.config.agentWorkspaceDir);
@@ -251,7 +299,7 @@ export class ControlCenterServer {
       }
       if (url.pathname === '/') {
         res.writeHead(200, { 'Content-Type': 'text/html; charset=utf-8' });
-        res.end(renderControlCenterHtml());
+        res.end('<!doctype html><title>Agent Bond</title><p style="font-family:sans-serif">The web app is not built yet. Run <code>npm run build</code>.</p>');
         return;
       }
     }
@@ -293,22 +341,11 @@ export class ControlCenterServer {
         'Cache-Control': 'no-cache',
         Connection: 'keep-alive',
       });
+      res.write('retry: 3000\n');
       res.write('data: {"type":"connected"}\n\n');
       this.sseClients.add(res);
       req.on('close', () => this.sseClients.delete(res));
-      return;
-    }
-
-    // Web App Visibility Heartbeat for Web <-> Self-Chat Smart Hand-Off
-    if (method === 'POST' && url.pathname === '/api/heartbeat') {
-      const body = await readJsonBody(req);
-      const clientId = String(body['clientId'] ?? 'default').slice(0, 64);
-      const visible = body['visible'] !== false;
-      this.deps.orchestrator.runtimeState.recordWebHeartbeat(clientId, visible);
-      sendJson(res, 200, {
-        ok: true,
-        control: this.deps.orchestrator.runtimeState.getSnapshot(),
-      });
+      this.ensureSsePing();
       return;
     }
 
@@ -316,8 +353,6 @@ export class ControlCenterServer {
     if (method === 'GET' && url.pathname === '/api/status') {
       const preflight = this.deps.getPreflight();
       const syncedGroups = this.deps.db.listSyncedGroups();
-      const contacts = this.deps.db.listSyncedContacts();
-      const digest = this.deps.db.getDailyDigestStats();
       sendJson(res, 200, {
         preflight,
         setupSteps: buildSetupGuide(preflight),
@@ -325,22 +360,24 @@ export class ControlCenterServer {
           status: this.deps.transport.getStatus(),
           qrDataUrl: this.deps.transport.getQrDataUrl(),
           ownJid: this.deps.transport.getOwnJid(),
-          targetGroupJid: this.deps.transport.getTargetGroupJid(),
-          activeGroupJids: this.deps.transport.getActiveGroupJids?.() ?? [],
+          connection: this.deps.transport.getConnectionInfo?.() ?? null,
+          enabled: this.deps.db.getSetting('whatsapp_enabled') !== 'false',
+          lastDirectorySyncAt: this.deps.orchestrator.getLastFullDirectorySyncAt(),
         },
         queue: {
           pending: this.deps.orchestrator.queue.size(),
           processing: this.deps.orchestrator.queue.isProcessing(),
         },
         control: this.deps.orchestrator.runtimeState.getSnapshot(),
-        digest,
         counts: {
           activeGroups: syncedGroups.filter((g) => g.isActive).length,
           totalGroups: syncedGroups.length,
-          totalContacts: contacts.length,
-          pendingApprovals: this.deps.db.listApprovals('pending', 200).length,
-          overnightPending: this.deps.db.listOvernightItems('pending', 200).length,
-          restrictedUnacked: this.deps.db.listRestrictedAlerts(true, 200).length,
+          totalContacts: this.deps.db.countSyncedContacts(),
+          // Chat drafts (@group previews) live inline in Chat, not in Needs me.
+          pendingApprovals: this.deps.db
+            .listApprovals('pending', 200)
+            .filter((a) => !a.reasonsJson.includes(OWNER_PREVIEW_REASON)).length,
+          pendingPermissions: this.deps.db.listPermissionRequests('pending', 200).length,
         },
       });
       return;
@@ -355,6 +392,13 @@ export class ControlCenterServer {
 
     // Live Sync Groups & Contacts Button!
     if (method === 'POST' && url.pathname === '/api/sync') {
+      const waStatus = this.deps.transport.getStatus();
+      if (waStatus !== 'connected') {
+        sendJson(res, 409, {
+          error: `WhatsApp is ${waStatus.replace('_', ' ')} — sync will run automatically once it reconnects.`,
+        });
+        return;
+      }
       const result = await this.deps.orchestrator.syncDirectoryFromTransport();
       sendJson(res, 200, {
         ok: true,
@@ -367,7 +411,7 @@ export class ControlCenterServer {
       return;
     }
 
-    // Control Plane (Master Kill Switch, Blackout, Full Auto, Hand-Off, Working Hours, Digest)
+    // Pause / resume the agent everywhere
     if (method === 'GET' && url.pathname === '/api/control') {
       sendJson(res, 200, { control: this.deps.orchestrator.runtimeState.getSnapshot() });
       return;
@@ -377,42 +421,14 @@ export class ControlCenterServer {
       const body = await readJsonBody(req);
       const rt = this.deps.orchestrator.runtimeState;
       if (typeof body['masterPaused'] === 'boolean') rt.setMasterPaused(body['masterPaused']);
-      if (typeof body['strictBlackoutPause'] === 'boolean') rt.setStrictBlackoutPause(body['strictBlackoutPause']);
-      if (typeof body['fullAutoMode'] === 'boolean') rt.setFullAutoMode(body['fullAutoMode']);
       if (typeof body['debounceMs'] === 'number') rt.setDebounceMs(body['debounceMs']);
-      if (typeof body['ownerTriggerPrefix'] === 'string') rt.setOwnerTriggerPrefix(body['ownerTriggerPrefix']);
-      if (
-        body['controlSurfaceMode'] === 'auto' ||
-        body['controlSurfaceMode'] === 'force_self_chat' ||
-        body['controlSurfaceMode'] === 'web_only'
-      ) {
-        rt.setControlSurfaceMode(body['controlSurfaceMode'] as ControlSurfaceMode);
-      }
-      if (body['workingHours'] && typeof body['workingHours'] === 'object') {
-        const wh = body['workingHours'] as Partial<WorkingHoursSchedule>;
-        const current = rt.getGlobalWorkingHours();
-        rt.setGlobalWorkingHours({
-          enabled: typeof wh.enabled === 'boolean' ? wh.enabled : current.enabled,
-          timezone: typeof wh.timezone === 'string' && wh.timezone.trim() ? wh.timezone.trim() : current.timezone,
-          days: Array.isArray(wh.days) ? wh.days.map(Number) : current.days,
-          startTime: typeof wh.startTime === 'string' ? wh.startTime : current.startTime,
-          endTime: typeof wh.endTime === 'string' ? wh.endTime : current.endTime,
-        });
-      }
-      if (typeof body['dailyDigestEnabled'] === 'boolean' || typeof body['dailyDigestTime'] === 'string') {
-        const cur = rt.getDailyDigestConfig();
-        rt.setDailyDigestConfig(
-          typeof body['dailyDigestEnabled'] === 'boolean' ? body['dailyDigestEnabled'] : cur.enabled,
-          typeof body['dailyDigestTime'] === 'string' ? body['dailyDigestTime'] : cur.time
-        );
-      }
       const snap = rt.getSnapshot();
       this.deps.orchestrator.emit('control_updated', snap);
       sendJson(res, 200, { ok: true, control: snap });
       return;
     }
 
-    // Owner Command Chat (@Group, @username 1-time DM, /ask, /status, /pause, /sync...)
+    // The Owner's chat with the agent: `@group …` drafts for a group, anything else is a private question.
     if (method === 'POST' && url.pathname === '/api/command') {
       const body = await readJsonBody(req);
       const text = String(body['text'] ?? '').trim();
@@ -420,37 +436,78 @@ export class ControlCenterServer {
         sendJson(res, 400, { error: 'Command text cannot be empty' });
         return;
       }
-      const result = await this.deps.orchestrator.handleOwnerCommand(text, 'web');
-      sendJson(res, 200, result);
+      // The web Chat page is one persistent thread: store both sides.
+      const ownerEntry = this.deps.db.addOwnerChat('owner', text);
+      this.deps.orchestrator.emit('owner_chat', ownerEntry);
+      let result;
+      try {
+        result = await this.deps.orchestrator.handleOwnerCommand(text);
+      } catch (err) {
+        result = { ok: false, replyText: `Something went wrong: ${err instanceof Error ? err.message : String(err)}` };
+      }
+      const replyText = String(result.replyText ?? '')
+        .replace(/^\[Bond\]\s*/, '')
+        .trim();
+      const agentEntry = this.deps.db.addOwnerChat('agent', replyText || 'Done.', {
+        ok: result.ok,
+        action: 'action' in result ? result.action : undefined,
+        targetJid: 'targetJid' in result ? result.targetJid : undefined,
+        approvalId: 'approvalId' in result ? result.approvalId : undefined,
+        permissionRequestId: 'permissionRequestId' in result ? result.permissionRequestId : undefined,
+      });
+      this.deps.orchestrator.emit('owner_chat', agentEntry);
+      sendJson(res, 200, { ...result, chat: { owner: ownerEntry, agent: agentEntry } });
       return;
     }
 
-    // Groups Directory & Per-Group Config + Chat Export Import
+    // Unified Chat feed: every group's messages + agent replies + the Owner thread + approvals
+    if (method === 'GET' && url.pathname === '/api/feed') {
+      const groupJid = url.searchParams.get('groupJid')?.trim() || undefined;
+      const limit = Math.min(500, Math.max(20, Number(url.searchParams.get('limit') ?? 200) || 200));
+      const groupsByJid = new Map(this.deps.db.listSyncedGroups().map((g) => [g.jid, g]));
+      const messages = this.deps.db.listFeedMessages({ groupJid, limit });
+      const ownerChat = this.deps.db
+        .listOwnerChat(limit)
+        .filter((c) => !groupJid || (c.meta as { targetJid?: string } | null)?.targetJid === groupJid);
+      const approvals = this.deps.db.listApprovals(undefined, 200).filter((a) => !groupJid || a.groupJid === groupJid);
+      const enrich = (a: (typeof approvals)[number]) => ({
+        ...a,
+        isPreview: a.reasonsJson.includes(OWNER_PREVIEW_REASON),
+        groupSubject: groupsByJid.get(a.groupJid)?.subject ?? a.groupJid,
+        messageBody: this.deps.db.getMessageById(a.messageId)?.body ?? '',
+      });
+      sendJson(res, 200, {
+        messages: messages.map((m) => ({
+          id: m.id,
+          groupJid: m.groupJid,
+          role: m.role,
+          senderName: m.senderName,
+          mediaType: m.mediaType,
+          body: m.body,
+          transcript: m.transcript,
+          hasAttachment: Boolean(m.attachmentPath),
+          attachmentName: m.attachmentPath ? path.basename(m.attachmentPath) : null,
+          timestampMs: m.timestampMs,
+          taskStatus: m.taskStatus,
+        })),
+        ownerChat,
+        approvals: approvals.map(enrich),
+        permissions: this.deps.db
+          .listPermissionRequests('all', 100)
+          .filter((p) => !groupJid || p.groupJid === groupJid)
+          .map((p) => this.describePermission(p)),
+        processingGroups: this.deps.db.listProcessingTaskGroups(),
+      });
+      return;
+    }
+
+    // Groups: list and per-group settings
     if (method === 'GET' && url.pathname === '/api/groups') {
       const synced = this.deps.db.listSyncedGroups();
-      const liveGroups = await this.deps.transport.listGroups().catch(() => []);
+      // `?synced=1` skips the live WhatsApp query (slow with hundreds of groups); the UI uses it on every refresh.
+      const liveGroups =
+        url.searchParams.get('synced') === '1' ? [] : await this.deps.transport.listGroups().catch(() => []);
       sendJson(res, 200, { groups: liveGroups, syncedGroups: synced });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/groups/select') {
-      const body = await readJsonBody(req);
-      const groupJid = String(body['groupJid'] ?? '').trim();
-      if (!groupJid.endsWith('@g.us')) {
-        sendJson(res, 400, { error: 'Group JID must end with @g.us' });
-        return;
-      }
-      this.deps.config.targetGroupJid = groupJid;
-      this.deps.transport.setTargetGroupJid(groupJid);
-      this.deps.db.setSetting('target_group_jid', groupJid);
-      if (!this.deps.db.getSyncedGroup(groupJid)) {
-        this.deps.db.upsertSyncedGroup({ jid: groupJid, subject: groupJid, participantCount: 0, defaultActive: true });
-      } else {
-        this.deps.db.updateGroupConfig(groupJid, { isActive: true });
-      }
-      this.deps.orchestrator.refreshTransportActiveGroups();
-      this.deps.orchestrator.log('info', 'setup', `Bound Agent Bond to WhatsApp group: ${groupJid}`);
-      sendJson(res, 200, { ok: true, groupJid });
       return;
     }
 
@@ -473,12 +530,6 @@ export class ControlCenterServer {
           typeof body['replyToOwnerTriggers'] === 'boolean' ? body['replyToOwnerTriggers'] : undefined,
         toneInstructions: typeof body['toneInstructions'] === 'string' ? body['toneInstructions'] : undefined,
         replySignature: typeof body['replySignature'] === 'string' ? body['replySignature'] : undefined,
-        enabledSkills: Array.isArray(body['enabledSkills']) ? body['enabledSkills'].map(String) : undefined,
-        workingHoursJson:
-          body['workingHoursJson'] === null || typeof body['workingHoursJson'] === 'string'
-            ? (body['workingHoursJson'] as string | null)
-            : undefined,
-        retentionDays: typeof body['retentionDays'] === 'number' ? body['retentionDays'] : undefined,
       });
       if (!updated) {
         sendJson(res, 404, { error: 'Group not found' });
@@ -486,106 +537,6 @@ export class ControlCenterServer {
       }
       this.deps.orchestrator.refreshTransportActiveGroups();
       sendJson(res, 200, { ok: true, group: updated });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/groups/import') {
-      const body = await readJsonBody(req);
-      const groupJid = String(body['groupJid'] ?? '').trim();
-      const rawText = String(body['content'] ?? '');
-      const ownerDisplayName =
-        typeof body['ownerDisplayName'] === 'string' ? body['ownerDisplayName'].trim() : undefined;
-      if (!groupJid.endsWith('@g.us') || !rawText.trim()) {
-        sendJson(res, 400, { error: 'groupJid and chat export .txt content are required' });
-        return;
-      }
-      const stats = importWhatsAppChatExport(
-        this.deps.db,
-        groupJid,
-        rawText,
-        ownerDisplayName ? ['You', 'Owner', ownerDisplayName] : ['You', 'Owner']
-      );
-      this.deps.orchestrator.log(
-        'info',
-        'import',
-        `Imported ${stats.imported} WhatsApp chat export messages into ${groupJid}.`
-      );
-      sendJson(res, 200, { ok: true, importedCount: stats.imported, ...stats });
-      return;
-    }
-
-    // Contacts / People Directory (for @username 1-time Outbound DM)
-    if (method === 'GET' && url.pathname === '/api/contacts') {
-      sendJson(res, 200, { contacts: this.deps.db.listSyncedContacts(500) });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/contacts/update') {
-      const body = await readJsonBody(req);
-      const jid = String(body['jid'] ?? '').trim();
-      if (!jid) {
-        sendJson(res, 400, { error: 'Contact jid is required' });
-        return;
-      }
-      const updated = this.deps.db.updateContactMeta(jid, {
-        handle: typeof body['handle'] === 'string' ? body['handle'] : undefined,
-        displayName: typeof body['displayName'] === 'string' ? body['displayName'] : undefined,
-      });
-      if (!updated) {
-        sendJson(res, 404, { error: 'Contact not found' });
-        return;
-      }
-      sendJson(res, 200, { ok: true, contact: updated });
-      return;
-    }
-
-    // 3-Tier Permission Matrix CRUD
-    if (method === 'GET' && url.pathname === '/api/permissions') {
-      const groupParam = url.searchParams.get('groupJid');
-      const rules = groupParam ? this.deps.db.listPermissionRules(groupParam) : this.deps.db.listPermissionRules();
-      sendJson(res, 200, { rules });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/permissions') {
-      const body = await readJsonBody(req);
-      const tier = String(body['tier'] ?? '') as PermissionTier;
-      const ruleType = String(body['ruleType'] ?? '') as PermissionRuleType;
-      const pattern = String(body['pattern'] ?? '').trim();
-      if (!['auto', 'ask_me', 'restricted'].includes(tier) || !['tool', 'skill', 'topic'].includes(ruleType) || !pattern) {
-        sendJson(res, 400, { error: 'Valid tier, ruleType, and pattern are required' });
-        return;
-      }
-      const rule = this.deps.db.addPermissionRule({
-        tier,
-        scopeGroupJid: typeof body['scopeGroupJid'] === 'string' && body['scopeGroupJid'].trim() ? body['scopeGroupJid'].trim() : null,
-        ruleType,
-        pattern,
-        description: typeof body['description'] === 'string' ? body['description'] : '',
-      });
-      sendJson(res, 200, { ok: true, rule });
-      return;
-    }
-
-    const permMatch = /^\/api\/permissions\/(\d+)$/.exec(url.pathname);
-    if (permMatch && method === 'PATCH') {
-      const id = Number(permMatch[1]);
-      const body = await readJsonBody(req);
-      this.deps.db.updatePermissionRule(id, {
-        tier: ['auto', 'ask_me', 'restricted'].includes(String(body['tier']))
-          ? (body['tier'] as PermissionTier)
-          : undefined,
-        pattern: typeof body['pattern'] === 'string' ? body['pattern'] : undefined,
-        description: typeof body['description'] === 'string' ? body['description'] : undefined,
-        enabled: typeof body['enabled'] === 'boolean' ? body['enabled'] : undefined,
-      });
-      sendJson(res, 200, { ok: true });
-      return;
-    }
-
-    if (permMatch && method === 'DELETE') {
-      this.deps.db.deletePermissionRule(Number(permMatch[1]));
-      sendJson(res, 200, { ok: true });
       return;
     }
 
@@ -673,55 +624,6 @@ export class ControlCenterServer {
       return;
     }
 
-    // While You Slept (Overnight Inbox)
-    if (method === 'GET' && url.pathname === '/api/overnight') {
-      const status = url.searchParams.get('status') as 'pending' | 'ran' | 'dismissed' | null;
-      sendJson(res, 200, { items: this.deps.db.listOvernightItems(status ?? undefined, 100) });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/overnight/run-all') {
-      const ranCount = await this.deps.orchestrator.runAllOvernightItems();
-      sendJson(res, 200, { ok: true, ranCount });
-      return;
-    }
-
-    const overnightActMatch = /^\/api\/overnight\/(\d+)\/(run|dismiss)$/.exec(url.pathname);
-    if (method === 'POST' && overnightActMatch) {
-      const id = Number(overnightActMatch[1]);
-      if (overnightActMatch[2] === 'run') {
-        await this.deps.orchestrator.runOvernightItem(id);
-      } else {
-        this.deps.orchestrator.dismissOvernightItem(id);
-      }
-      sendJson(res, 200, { ok: true });
-      return;
-    }
-
-    // Restricted Alerts, Daily Digest, and 1-Time Outbound DM Audit Log
-    if (method === 'GET' && url.pathname === '/api/restricted') {
-      const onlyUnacked = url.searchParams.get('unacked') === 'true';
-      sendJson(res, 200, { alerts: this.deps.db.listRestrictedAlerts(onlyUnacked, 100) });
-      return;
-    }
-
-    const restrictedAckMatch = /^\/api\/restricted\/(\d+)\/ack$/.exec(url.pathname);
-    if (method === 'POST' && restrictedAckMatch) {
-      this.deps.db.acknowledgeRestrictedAlert(Number(restrictedAckMatch[1]));
-      sendJson(res, 200, { ok: true });
-      return;
-    }
-
-    if (method === 'GET' && url.pathname === '/api/digest') {
-      sendJson(res, 200, { digest: this.deps.db.getDailyDigestStats() });
-      return;
-    }
-
-    if (method === 'GET' && url.pathname === '/api/dms') {
-      sendJson(res, 200, { dms: this.deps.db.listOneTimeDmLogs(100) });
-      return;
-    }
-
     // Approvals
     if (method === 'GET' && url.pathname === '/api/approvals') {
       const statusParam = url.searchParams.get('status') as
@@ -730,7 +632,14 @@ export class ControlCenterServer {
         | 'approved_silent'
         | 'rejected'
         | null;
-      const approvals = this.deps.db.listApprovals(statusParam ?? undefined, 100);
+      const groupsByJid = new Map(this.deps.db.listSyncedGroups().map((g) => [g.jid, g]));
+      const approvals = this.deps.db.listApprovals(statusParam ?? undefined, 100).map((a) => ({
+        ...a,
+        isPreview: a.reasonsJson.includes(OWNER_PREVIEW_REASON),
+        groupSubject: groupsByJid.get(a.groupJid)?.subject ?? a.groupJid,
+        groupHandle: groupsByJid.get(a.groupJid)?.handle ?? '',
+        messageBody: this.deps.db.getMessageById(a.messageId)?.body ?? '',
+      }));
       sendJson(res, 200, { approvals });
       return;
     }
@@ -774,24 +683,6 @@ export class ControlCenterServer {
       return;
     }
 
-    // Messages (per-group or default group)
-    if (method === 'GET' && url.pathname === '/api/messages') {
-      const q = url.searchParams.get('q')?.trim();
-      const groupJid =
-        url.searchParams.get('groupJid')?.trim() ||
-        this.deps.transport.getTargetGroupJid() ||
-        this.deps.config.targetGroupJid ||
-        this.deps.db.listSyncedGroups(true)[0]?.jid ||
-        '';
-      if (q && groupJid) {
-        sendJson(res, 200, { hits: searchGroupHistory(this.deps.db, groupJid, q, 25), groupJid });
-        return;
-      }
-      const messages = groupJid ? this.deps.db.getRecentMessages(groupJid, 60) : [];
-      sendJson(res, 200, { messages, groupJid });
-      return;
-    }
-
     if (method === 'GET' && url.pathname === '/api/logs') {
       sendJson(res, 200, { logs: this.deps.db.listLogs(150) });
       return;
@@ -806,73 +697,137 @@ export class ControlCenterServer {
       return;
     }
 
-    // Threshold & legacy rules
-    if (method === 'GET' && url.pathname === '/api/rules') {
+    // -------- Agent page: brain (Claude / Codex), connectors, permissions, skills --------
+    if (method === 'GET' && url.pathname === '/api/agent') {
+      const ws = this.deps.config.agentWorkspaceDir;
+      const preflight = this.deps.getPreflight();
+      const rt = this.deps.orchestrator.runtimeState;
       sendJson(res, 200, {
-        autoApproveMaxAmount: this.deps.config.autoApproveMaxAmount,
-        minAutoApproveConfidence: this.deps.config.minAutoApproveConfidence,
-        sensitiveActionPrefixes: this.deps.config.sensitiveActionPrefixes,
-        selfChatApprovalsEnabled: this.deps.config.selfChatApprovalsEnabled,
+        provider: rt.getProvider(),
+        fallbackEnabled: rt.isFallbackEnabled(),
+        rateLimitedUntil: rt.getRateLimitedUntilIso(),
+        providers: {
+          claude: {
+            cli: preflight.claude,
+            model: rt.getModel('claude') || this.deps.config.claudeModel,
+            models: [
+              { id: 'sonnet', label: 'Sonnet', hint: 'Balanced — best for most groups' },
+              { id: 'opus', label: 'Opus', hint: 'Smartest — slower, uses more of your plan' },
+              { id: 'haiku', label: 'Haiku', hint: 'Fastest and lightest' },
+            ],
+          },
+          codex: {
+            cli: preflight.codex ?? null,
+            model: rt.getModel('codex') || '',
+            models: [{ id: '', label: 'Default', hint: 'The model set in your Codex config' }],
+          },
+        },
+        whatsapp: {
+          enabled: this.deps.db.getSetting('whatsapp_enabled') !== 'false',
+          status: this.deps.transport.getStatus(),
+          ownJid: this.deps.transport.getOwnJid(),
+          qrDataUrl: this.deps.transport.getQrDataUrl(),
+          connection: this.deps.transport.getConnectionInfo?.() ?? null,
+        },
+        allowedTools: listAllowedTools(ws).map((t) => ({ id: t, label: describeTool(t) })),
+        skills: listWorkspaceSkills(ws),
       });
       return;
     }
 
-    if (method === 'POST' && url.pathname === '/api/rules') {
+    if (method === 'POST' && url.pathname === '/api/agent/settings') {
       const body = await readJsonBody(req);
-      if (typeof body['autoApproveMaxAmount'] === 'number' && body['autoApproveMaxAmount'] >= 0) {
-        this.deps.config.autoApproveMaxAmount = body['autoApproveMaxAmount'];
-        this.deps.db.setSetting('auto_approve_max_amount', String(body['autoApproveMaxAmount']));
+      const rt = this.deps.orchestrator.runtimeState;
+      if (body['provider'] === 'claude' || body['provider'] === 'codex') rt.setProvider(body['provider']);
+      if (typeof body['fallbackEnabled'] === 'boolean') rt.setFallbackEnabled(body['fallbackEnabled']);
+      if (typeof body['claudeModel'] === 'string') {
+        if (!['sonnet', 'opus', 'haiku'].includes(body['claudeModel'])) {
+          sendJson(res, 400, { error: 'Claude model must be sonnet, opus or haiku' });
+          return;
+        }
+        rt.setModel('claude', body['claudeModel']);
       }
-      if (
-        typeof body['minAutoApproveConfidence'] === 'number' &&
-        body['minAutoApproveConfidence'] >= 0 &&
-        body['minAutoApproveConfidence'] <= 1
-      ) {
-        this.deps.config.minAutoApproveConfidence = body['minAutoApproveConfidence'];
-        this.deps.db.setSetting('min_auto_approve_confidence', String(body['minAutoApproveConfidence']));
-      }
-      if (typeof body['sensitiveActionPrefixes'] === 'string') {
-        const list = body['sensitiveActionPrefixes']
-          .split(',')
-          .map((s) => s.trim().toLowerCase())
-          .filter(Boolean);
-        this.deps.config.sensitiveActionPrefixes = list;
-        this.deps.db.setSetting('sensitive_action_prefixes', list.join(','));
-      }
-      if (typeof body['selfChatApprovalsEnabled'] === 'boolean') {
-        this.deps.config.selfChatApprovalsEnabled = body['selfChatApprovalsEnabled'];
-        this.deps.transport.setSelfChatApprovalsEnabled(body['selfChatApprovalsEnabled']);
-        this.deps.db.setSetting('self_chat_approvals_enabled', String(body['selfChatApprovalsEnabled']));
-      }
-      sendJson(res, 200, { ok: true });
+      if (typeof body['codexModel'] === 'string') rt.setModel('codex', body['codexModel'].trim() || null);
+      this.deps.orchestrator.log('info', 'agent', 'Agent brain settings changed.', rt.getSnapshot());
+      sendJson(res, 200, { ok: true, control: rt.getSnapshot() });
       return;
     }
 
-    // MCP & Workspace Memory/Skills Editor
-    if (method === 'GET' && url.pathname === '/api/mcp') {
-      const livePath = path.join(this.deps.config.agentWorkspaceDir, '.mcp.json');
-      const examplePath = path.join(this.deps.config.agentWorkspaceDir, '.mcp.json.example');
-      const content = fs.existsSync(livePath)
-        ? fs.readFileSync(livePath, 'utf8')
-        : fs.existsSync(examplePath)
-          ? fs.readFileSync(examplePath, 'utf8')
-          : '{\n  "mcpServers": {}\n}\n';
-      sendJson(res, 200, { exists: fs.existsSync(livePath), content });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/mcp') {
+    if (method === 'POST' && url.pathname === '/api/agent/disallow') {
       const body = await readJsonBody(req);
-      const raw = String(body['content'] ?? '');
-      const parsed = JSON.parse(raw) as Record<string, unknown>;
-      if (typeof parsed !== 'object' || parsed === null) {
-        sendJson(res, 400, { error: '.mcp.json must be a JSON object' });
+      const tool = String(body['tool'] ?? '').trim();
+      if (!tool) {
+        sendJson(res, 400, { error: 'tool is required' });
         return;
       }
-      const livePath = path.join(this.deps.config.agentWorkspaceDir, '.mcp.json');
-      fs.writeFileSync(livePath, JSON.stringify(parsed, null, 2) + '\n', 'utf8');
-      this.deps.orchestrator.log('info', 'mcp', 'Updated agent-workspace/.mcp.json');
+      disallowTool(this.deps.config.agentWorkspaceDir, tool);
+      this.deps.orchestrator.log('info', 'permission', `${describeTool(tool)} will ask you again before use.`);
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // Connectors come from the Claude CLI itself (claude.ai integrations + `claude mcp add`).
+    if (method === 'GET' && url.pathname === '/api/agent/connectors') {
+      sendJson(res, 200, await this.getConnectors(url.searchParams.get('refresh') === '1'));
+      return;
+    }
+
+    // -------- Permission requests: tool calls the agent's CLI refused, waiting for the Owner --------
+    if (method === 'GET' && url.pathname === '/api/permission-requests') {
+      sendJson(res, 200, {
+        requests: this.deps.db.listPermissionRequests('pending', 100).map((p) => this.describePermission(p)),
+      });
+      return;
+    }
+
+    const permResolve = /^\/api\/permission-requests\/(\d+)\/resolve$/.exec(url.pathname);
+    if (method === 'POST' && permResolve) {
+      const body = await readJsonBody(req);
+      const decision = String(body['decision'] ?? '');
+      if (decision !== 'allow_once' && decision !== 'allow_always' && decision !== 'deny') {
+        sendJson(res, 400, { error: 'decision must be allow_once, allow_always or deny' });
+        return;
+      }
+      const id = Number(permResolve[1]);
+      const reqRec = this.deps.db.getPermissionRequest(id);
+      if (!reqRec || reqRec.status !== 'pending') {
+        sendJson(res, 409, { error: 'This request was already answered.' });
+        return;
+      }
+      // The agent continues in the background (it can take a while); the UI updates via events.
+      void this.deps.orchestrator
+        .resolvePermission(id, decision)
+        .catch((err) => this.deps.orchestrator.log('error', 'permission', `Could not continue: ${String(err)}`));
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    const waMatch = /^\/api\/whatsapp\/(connect|disconnect|relink)$/.exec(url.pathname);
+    if (method === 'POST' && waMatch) {
+      const t = this.deps.transport;
+      if (!t.start || !t.stop) {
+        sendJson(res, 400, { error: 'This WhatsApp transport cannot be switched on or off.' });
+        return;
+      }
+      const action = waMatch[1];
+      if (action === 'disconnect') {
+        this.deps.db.setSetting('whatsapp_enabled', 'false');
+        await t.stop();
+        this.deps.orchestrator.log('warn', 'whatsapp', 'WhatsApp switched OFF from the web app.');
+      } else {
+        if (action === 'relink') {
+          // Forget this linked device so a fresh QR code is shown.
+          await t.stop();
+          fs.rmSync(path.join(this.deps.config.dataDir, 'auth'), { recursive: true, force: true });
+          this.deps.orchestrator.log('warn', 'whatsapp', 'WhatsApp link reset — scan the new QR code.');
+        }
+        this.deps.db.setSetting('whatsapp_enabled', 'true');
+        void t.start().catch((err) =>
+          this.deps.orchestrator.log('error', 'whatsapp', `Could not start WhatsApp: ${String(err)}`)
+        );
+        if (action === 'connect') this.deps.orchestrator.log('info', 'whatsapp', 'WhatsApp switched ON from the web app.');
+      }
+      sendJson(res, 200, { ok: true, status: t.getStatus() });
       return;
     }
 
@@ -892,60 +847,6 @@ export class ControlCenterServer {
       fs.mkdirSync(path.dirname(full), { recursive: true });
       fs.writeFileSync(full, content, 'utf8');
       this.deps.orchestrator.log('info', 'workspace', `Updated workspace file: ${rel}`);
-      sendJson(res, 200, { ok: true });
-      return;
-    }
-
-    // Learning Loop
-    if (method === 'GET' && url.pathname === '/api/learning') {
-      const assets = discoverWorkspaceAssets(this.deps.config.agentWorkspaceDir);
-      sendJson(res, 200, {
-        proposals: this.deps.db.listLearningProposals(undefined, 50),
-        feedback: this.deps.db.listFeedback(false, 50),
-        skills: assets.skills,
-        memoryFiles: assets.memoryFiles,
-      });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/learning/teach') {
-      const body = await readJsonBody(req);
-      const note = String(body['note'] ?? '').trim();
-      if (!note) {
-        sendJson(res, 400, { error: 'Teaching note cannot be empty' });
-        return;
-      }
-      const rec = this.deps.db.addFeedback({
-        source: 'manual_teach',
-        afterText: note,
-        note: 'Direct Owner rule taught via Private Web Control Center.',
-      });
-      this.deps.orchestrator.log('info', 'learning', 'Owner taught new rule via Web UI.');
-      sendJson(res, 200, { feedback: rec });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/learning/reflect') {
-      if (!this.deps.learning) {
-        sendJson(res, 501, { error: 'Learning engine not attached' });
-        return;
-      }
-      const out = await this.deps.learning.runReflection();
-      sendJson(res, 200, out);
-      return;
-    }
-
-    const propMatch = /^\/api\/learning\/proposals\/(\d+)\/(accept|dismiss|rollback)$/.exec(url.pathname);
-    if (method === 'POST' && propMatch) {
-      if (!this.deps.learning) {
-        sendJson(res, 501, { error: 'Learning engine not attached' });
-        return;
-      }
-      const id = Number(propMatch[1]);
-      const act = propMatch[2];
-      if (act === 'accept') await this.deps.learning.acceptProposal(id);
-      else if (act === 'dismiss') await this.deps.learning.dismissProposal(id);
-      else await this.deps.learning.rollbackProposal(id);
       sendJson(res, 200, { ok: true });
       return;
     }

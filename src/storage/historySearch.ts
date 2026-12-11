@@ -114,7 +114,7 @@ export function searchGroupHistory(
 
 /**
  * Owner-only cross-group search across all activated groups (used exclusively for private
- * Self-Chat / Web UI `/ask` queries — NEVER passed into group-facing replies).
+ * the Owner's private web chat — NEVER passed into group-facing replies).
  */
 export function searchAllActiveGroupsForOwner(
   db: BondDatabase,

@@ -5,30 +5,13 @@ export type MediaType = 'text' | 'image' | 'pdf' | 'audio' | 'document';
 export type DocumentStatus = 'auto_approved' | 'approved' | 'pending_approval' | 'rejected' | 'ignored';
 export type TaskStatus = 'queued' | 'processing' | 'awaiting_approval' | 'completed' | 'failed' | 'ignored';
 export type ApprovalStatus = 'pending' | 'approved_sent' | 'approved_silent' | 'rejected';
-export type ProposalStatus = 'pending' | 'accepted' | 'dismissed' | 'rolled_back';
-export type ProposalTargetType = 'memory' | 'skill';
 export type LogLevel = 'info' | 'warn' | 'error' | 'debug';
 
 // --- v2 Types ---
 export type GroupTriggerMode = 'mention_only' | 'all_work';
-export type PermissionTier = 'auto' | 'ask_me' | 'restricted';
-export type PermissionRuleType = 'tool' | 'skill' | 'topic';
 export type ScheduleCadence = 'once' | 'daily' | 'weekly' | 'monthly' | 'cron';
 export type ScheduleDeliveryMode = 'direct_send' | 'approval_first';
-export type ControlSurfaceMode = 'auto' | 'force_self_chat' | 'web_only';
-export type ActiveControlSurface = 'web' | 'self_chat';
-export type OvernightStatus = 'pending' | 'ran' | 'dismissed';
 
-export interface WorkingHoursSchedule {
-  enabled: boolean;
-  timezone: string;
-  /** 0 = Sunday ... 6 = Saturday */
-  days: number[];
-  /** HH:mm 24-hour format */
-  startTime: string;
-  /** HH:mm 24-hour format */
-  endTime: string;
-}
 
 export interface SyncedGroupRecord {
   jid: string;
@@ -59,16 +42,6 @@ export interface SyncedContactRecord {
   updatedAt: string;
 }
 
-export interface PermissionRuleRecord {
-  id: number;
-  tier: PermissionTier;
-  scopeGroupJid: string | null;
-  ruleType: PermissionRuleType;
-  pattern: string;
-  description: string;
-  enabled: boolean;
-  createdAt: string;
-}
 
 export interface ScheduledJobRecord {
   id: number;
@@ -89,39 +62,8 @@ export interface ScheduledJobRecord {
   createdAt: string;
 }
 
-export interface OvernightItemRecord {
-  id: number;
-  messageId: number;
-  groupJid: string;
-  waMessageId: string;
-  senderName: string;
-  preview: string;
-  status: OvernightStatus;
-  createdAt: string;
-  resolvedAt: string | null;
-}
 
-export interface RestrictedAlertRecord {
-  id: number;
-  messageId: number | null;
-  groupJid: string;
-  senderName: string;
-  matchedRule: string;
-  excerpt: string;
-  acknowledged: boolean;
-  createdAt: string;
-}
 
-export interface OneTimeDmRecord {
-  id: number;
-  recipientJid: string;
-  recipientName: string;
-  handleUsed: string;
-  prompt: string;
-  messageSent: string;
-  status: 'sent' | 'failed' | 'blocked';
-  createdAt: string;
-}
 
 export const LineItemSchema = z.object({
   description: z.string(),
@@ -178,24 +120,20 @@ export type AgentOutput = z.infer<typeof AgentOutputSchema>;
 
 export interface AppConfig {
   targetGroupJid: string;
-  selfChatApprovalsEnabled: boolean;
-  approverJid: string;
   webHost: string;
   webPort: number;
   webAuthToken: string;
   ackDelayMs: number;
   ackMessage: string;
   sendTypingIndicator: boolean;
-  autoApproveMaxAmount: number;
-  minAutoApproveConfidence: number;
   defaultCurrency: string;
-  sensitiveActionPrefixes: string[];
   maxAttachmentMb: number;
   whisperBin: string;
   whisperModel: string;
   ffmpegBin: string;
   claudeBin: string;
   claudeModel: string;
+  codexBin: string;
   claudeTimeoutMs: number;
   dataDir: string;
   agentWorkspaceDir: string;
@@ -227,6 +165,8 @@ export interface PreflightReport {
   nodeVersion: string;
   nodeSupported: boolean;
   claude: ToolCheckResult;
+  /** Optional second brain. */
+  codex?: ToolCheckResult;
   ffmpeg: ToolCheckResult;
   whisper: ToolCheckResult;
   allCoreReady: boolean;
@@ -317,31 +257,7 @@ export interface ApprovalRecord {
   resolvedAt: string | null;
 }
 
-export interface FeedbackRecord {
-  id: number;
-  source: 'approval_edit' | 'approval_reject' | 'owner_group_message' | 'manual_teach';
-  approvalId: number | null;
-  messageId: number | null;
-  beforeText: string | null;
-  afterText: string | null;
-  note: string;
-  processed: boolean;
-  createdAt: string;
-}
 
-export interface LearningProposalRecord {
-  id: number;
-  targetType: ProposalTargetType;
-  targetPath: string;
-  title: string;
-  rationale: string;
-  beforeContent: string;
-  proposedContent: string;
-  status: ProposalStatus;
-  backupPath: string | null;
-  createdAt: string;
-  resolvedAt: string | null;
-}
 
 export interface ActivityLogRecord {
   id: number;

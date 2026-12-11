@@ -53,17 +53,3 @@ export function triageGroupMessage(input: {
   return { invokeClaude: false, reason: 'short_non_work_chatter' };
 }
 
-const OWNER_RULE_PATTERNS = [
-  /\b(always|never|from now on|make sure|remember to|don'?t|do not|categorize|category|gst|tax rate|already paid|mark .* paid|ignore this|hold payment|use .* for)\b/i,
-];
-
-/**
- * Detects whether a manual [Owner] message in the watched WhatsApp group
- * contains an authoritative rule, correction, or decision worth capturing
- * for the Owner-grounded self-improvement loop.
- */
-export function isOwnerLearningSignal(text: string): boolean {
-  const clean = text.trim();
-  if (clean.length < 15) return false;
-  return OWNER_RULE_PATTERNS.some((rx) => rx.test(clean));
-}

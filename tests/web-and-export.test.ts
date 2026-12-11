@@ -3,7 +3,8 @@ import os from 'node:os';
 import path from 'node:path';
 import ExcelJS from 'exceljs';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AgentBrain } from '../src/agent/claudeRunner.js';
+import type { AgentBrain } from '../src/agent/brain.js';
+import { RuntimeControlPlane } from '../src/control/runtimeState.js';
 import { AgentOrchestrator } from '../src/agent/orchestrator.js';
 import { ensureWorkspaceInitialized, loadConfig } from '../src/config.js';
 import { exportSpreadsheets } from '../src/export/spreadsheet.js';
@@ -101,7 +102,7 @@ describe('Phase 4: Private Web Control Center & Excel/CSV Exports', () => {
     db.close();
   });
 
-  it('enforces token auth and serves status, group binding, MCP editor, and exports over HTTP', async () => {
+  it('enforces token auth and serves status, the instructions file, and exports over HTTP', async () => {
     const tmp = fs.mkdtempSync(path.join(os.tmpdir(), 'bond-web-'));
     tmpDirs.push(tmp);
     const groupJid = '120363099999@g.us';
@@ -125,11 +126,9 @@ describe('Phase 4: Private Web Control Center & Excel/CSV Exports', () => {
       setTargetGroupJid: (jid) => {
         boundGroup = jid;
       },
-      setSelfChatApprovalsEnabled: () => {},
       listGroups: async () => [{ jid: groupJid, subject: 'Finance Ops', participantCount: 6 }],
       sendTyping: async () => {},
       sendTextMessage: async () => 'out-1',
-      sendSelfChatMessage: async () => 'self-1',
     };
 
     const brain: AgentBrain = {
@@ -152,8 +151,8 @@ describe('Phase 4: Private Web Control Center & Excel/CSV Exports', () => {
       db,
       transport,
       brain,
-      getTranscriberOptions: () => ({ ffmpegBin: null, whisperBin: null, whisperModel: 'base' }),
-      getClaudeBin: () => 'claude',
+      runtimeState: new RuntimeControlPlane(db),
+      getTranscriberOptions: () => ({ ffmpegBin: null, whisperBin: null }),
     });
 
     let preflight: PreflightReport = {
@@ -218,25 +217,20 @@ describe('Phase 4: Private Web Control Center & Excel/CSV Exports', () => {
       const statusJson = (await statusRes.json()) as { preflight: PreflightReport };
       expect(statusJson.preflight.claude.status).toBe('ready');
 
-      // List and bind single WhatsApp group
-      const grpRes = await fetch(`${base}/api/groups/select`, {
+      // The agent's instructions (AGENTS.md) are editable; nothing outside the workspace is.
+      const save = await fetch(`${base}/api/workspace/file`, {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify({ groupJid }),
+        body: JSON.stringify({ path: 'AGENTS.md', content: '# Agent Bond\nBe brief.\n' }),
       });
-      expect(grpRes.status).toBe(200);
-      expect(boundGroup).toBe(groupJid);
-
-      // Save .mcp.json for Stripe
-      const mcpRes = await fetch(`${base}/api/mcp`, {
+      expect(save.status).toBe(200);
+      expect(fs.readFileSync(path.join(config.agentWorkspaceDir, 'AGENTS.md'), 'utf8')).toContain('Be brief.');
+      const blocked = await fetch(`${base}/api/workspace/file`, {
         method: 'POST',
         headers: authHeaders,
-        body: JSON.stringify({
-          content: JSON.stringify({ mcpServers: { stripe: { command: 'npx', args: ['-y', '@stripe/mcp'] } } }),
-        }),
+        body: JSON.stringify({ path: '.claude/settings.json', content: '{}' }),
       });
-      expect(mcpRes.status).toBe(200);
-      expect(fs.existsSync(path.join(config.agentWorkspaceDir, '.mcp.json'))).toBe(true);
+      expect(blocked.status).toBe(500);
 
       // Export CSV works
       const csvRes = await fetch(`${base}/api/export/csv`, { headers: authHeaders });

@@ -237,6 +237,40 @@ export async function checkClaudeCli(
   };
 }
 
+/** OpenAI Codex CLI on the Owner's ChatGPT plan (optional second brain). */
+export async function checkCodexCli(configuredBin: string, runner: CommandRunner = defaultCommandRunner): Promise<ToolCheckResult> {
+  const home = os.homedir();
+  const binPath = await findBinary([configuredBin, 'codex'], [path.join(home, '.local', 'bin'), path.join(home, '.npm-global', 'bin'), '/usr/local/bin'], runner);
+  if (!binPath) {
+    return {
+      name: 'codex',
+      status: 'not_installed',
+      binaryPath: null,
+      version: null,
+      detail: 'Codex CLI is not installed (optional).',
+      installHint: 'npm install -g @openai/codex',
+      authHint: 'After installing, run: codex login (sign in with your ChatGPT account)',
+    };
+  }
+  const ver = await runner(binPath, ['--version'], 6000);
+  const version = ver.ok ? ver.stdout.split(/\r?\n/)[0] ?? null : null;
+  const status = await runner(binPath, ['login', 'status'], 6000);
+  const text = `${status.stdout}\n${status.stderr}`.toLowerCase();
+  const codexHome = process.env['CODEX_HOME'] || path.join(home, '.codex');
+  const authenticated = status.ok ? !text.includes('not logged in') : fs.existsSync(path.join(codexHome, 'auth.json'));
+  return authenticated
+    ? { name: 'codex', status: 'ready', binaryPath: binPath, version, detail: 'Codex CLI detected and signed in.', installHint: null, authHint: null }
+    : {
+        name: 'codex',
+        status: 'needs_auth',
+        binaryPath: binPath,
+        version,
+        detail: 'Codex CLI is installed but not signed in.',
+        installHint: null,
+        authHint: `Run "${binPath} login" in a terminal and sign in with ChatGPT.`,
+      };
+}
+
 export async function checkFfmpeg(
   configuredBin: string,
   distro: LinuxDistroInfo,
@@ -320,8 +354,9 @@ export async function runPreflight(
   const major = Number(nodeVersion.replace(/^v/, '').split('.')[0] ?? 0);
   const nodeSupported = major >= 22;
 
-  const [claude, ffmpeg, whisper] = await Promise.all([
+  const [claude, codex, ffmpeg, whisper] = await Promise.all([
     checkClaudeCli(config.claudeBin, distro, runner),
+    checkCodexCli(config.codexBin, runner),
     checkFfmpeg(config.ffmpegBin, distro, runner),
     checkWhisper(config.whisperBin, distro, runner),
   ]);
@@ -332,6 +367,7 @@ export async function runPreflight(
     nodeVersion,
     nodeSupported,
     claude,
+    codex,
     ffmpeg,
     whisper,
     allCoreReady: nodeSupported && claude.status === 'ready',

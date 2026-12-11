@@ -1,4 +1,4 @@
-import type { SyncedContactRecord, SyncedGroupRecord } from '../types.js';
+import type { SyncedGroupRecord } from '../types.js';
 
 export type ResolvedOwnerTarget =
   | {
@@ -8,29 +8,12 @@ export type ResolvedOwnerTarget =
       exactText: string | null;
       isRespondToRecent: boolean;
     }
-  | {
-      kind: 'contact';
-      contact: SyncedContactRecord;
-      handleUsed: string;
-      instruction: string;
-      exactText: string | null;
-    }
-  | {
-      kind: 'ambiguous';
-      query: string;
-      candidates: Array<{ kind: 'group' | 'contact'; label: string; handle: string; jid: string }>;
-    }
-  | {
-      kind: 'not_found';
-      query: string;
-    };
+  | { kind: 'ambiguous'; query: string; candidates: Array<{ label: string; handle: string; jid: string }> }
+  | { kind: 'not_found'; query: string };
 
 function extractExactPrefix(instruction: string): { instruction: string; exactText: string | null } {
   const m = /^(?:exact|say\s+exactly)\s*:\s*([\s\S]+)$/i.exec(instruction.trim());
-  if (m) {
-    return { instruction: m[1].trim(), exactText: m[1].trim() };
-  }
-  return { instruction: instruction.trim(), exactText: null };
+  return m ? { instruction: m[1].trim(), exactText: m[1].trim() } : { instruction: instruction.trim(), exactText: null };
 }
 
 function isRespondToRecentInstruction(text: string): boolean {
@@ -39,162 +22,49 @@ function isRespondToRecentInstruction(text: string): boolean {
   );
 }
 
+function toGroupTarget(group: SyncedGroupRecord, rest: string): ResolvedOwnerTarget {
+  const { instruction, exactText } = extractExactPrefix(rest);
+  return { kind: 'group', group, instruction, exactText, isRespondToRecent: !exactText && isRespondToRecentInstruction(instruction) };
+}
+
 /**
- * Safely resolves an Owner command starting with `@<target> <instruction>` against:
- * 1) ACTIVATED groups only (never inactive/personal groups!)
- * 2) Synced contacts & group members (for 1-time outbound DM)
- *
- * Supports both single-token handles (`@finance tell them...`) and multi-word names
- * (`@Finance Ops respond to them on what they said`, `@Rahul Sharma send him...`).
- * NEVER guesses when ambiguous!
+ * Resolves an Owner command `@<group> <instruction>` against ACTIVE groups only.
+ * Matches handles and multi-word names (`@Finance Ops reply to them`). Never guesses when ambiguous.
  */
-export function resolveOwnerAtCommand(
-  rawInput: string,
-  activeGroups: SyncedGroupRecord[],
-  contacts: SyncedContactRecord[]
-): ResolvedOwnerTarget | null {
+export function resolveOwnerAtCommand(rawInput: string, activeGroups: SyncedGroupRecord[]): ResolvedOwnerTarget | null {
   const trimmed = rawInput.trim();
   if (!trimmed.startsWith('@')) return null;
-
   const afterAt = trimmed.slice(1).trim();
   if (!afterAt) return null;
 
-  // Build candidate dictionary (exact handles + multi-word display/subject names)
-  interface Entry {
-    kind: 'group' | 'contact';
-    label: string;
-    handle: string;
-    jid: string;
-    matchKeys: string[];
-    group?: SyncedGroupRecord;
-    contact?: SyncedContactRecord;
-  }
-
-  const entries: Entry[] = [];
-  for (const g of activeGroups) {
-    entries.push({
-      kind: 'group',
-      label: `Group: ${g.subject}`,
-      handle: g.handle,
-      jid: g.jid,
-      matchKeys: [g.handle.toLowerCase(), g.subject.toLowerCase()].filter(Boolean),
-      group: g,
-    });
-  }
-  for (const c of contacts) {
-    const bestName = c.displayName || c.pushName || c.phone;
-    entries.push({
-      kind: 'contact',
-      label: `Person (1-time DM): ${bestName}`,
-      handle: c.handle,
-      jid: c.jid,
-      matchKeys: [
-        c.handle.toLowerCase(),
-        c.displayName.toLowerCase(),
-        c.pushName.toLowerCase(),
-        c.phone.toLowerCase(),
-      ].filter(Boolean),
-      contact: c,
-    });
-  }
-
-  // 1. Try longest exact name/handle prefix match at the start of `afterAt` (handles multi-word "@Finance Ops ...")
   const lowerAfter = afterAt.toLowerCase();
-  const exactPrefixMatches: Array<{ entry: Entry; matchedLen: number }> = [];
+  const keysOf = (g: SyncedGroupRecord) => [g.handle.toLowerCase(), g.subject.toLowerCase()].filter(Boolean);
+  const candidate = (g: SyncedGroupRecord) => ({ label: g.subject, handle: g.handle, jid: g.jid });
 
-  for (const entry of entries) {
-    let bestLen = 0;
-    for (const key of entry.matchKeys) {
-      if (
-        lowerAfter.startsWith(key) &&
-        (lowerAfter.length === key.length || /[\s,:;-]/.test(lowerAfter[key.length]))
-      ) {
-        if (key.length > bestLen) bestLen = key.length;
-      }
-    }
-    if (bestLen > 0) {
-      exactPrefixMatches.push({ entry, matchedLen: bestLen });
-    }
+  // 1. Longest exact handle/name at the start ("@Finance Ops ...").
+  const prefix: Array<{ group: SyncedGroupRecord; len: number }> = [];
+  for (const g of activeGroups) {
+    const len = Math.max(
+      0,
+      ...keysOf(g)
+        .filter((k) => lowerAfter.startsWith(k) && (lowerAfter.length === k.length || /[\s,:;-]/.test(lowerAfter[k.length])))
+        .map((k) => k.length)
+    );
+    if (len > 0) prefix.push({ group: g, len });
+  }
+  if (prefix.length > 0) {
+    const maxLen = Math.max(...prefix.map((p) => p.len));
+    const top = prefix.filter((p) => p.len === maxLen);
+    if (top.length > 1) return { kind: 'ambiguous', query: afterAt.slice(0, maxLen), candidates: top.map((t) => candidate(t.group)) };
+    return toGroupTarget(top[0].group, afterAt.slice(maxLen).replace(/^[\s,:;-]+/, ''));
   }
 
-  if (exactPrefixMatches.length > 0) {
-    const maxLen = Math.max(...exactPrefixMatches.map((m) => m.matchedLen));
-    const top = exactPrefixMatches.filter((m) => m.matchedLen === maxLen);
-    if (top.length > 1) {
-      return {
-        kind: 'ambiguous',
-        query: afterAt.slice(0, maxLen),
-        candidates: top.map((t) => ({
-          kind: t.entry.kind,
-          label: t.entry.label,
-          handle: t.entry.handle,
-          jid: t.entry.jid,
-        })),
-      };
-    }
-
-    const winner = top[0].entry;
-    const rest = afterAt.slice(maxLen).replace(/^[\s,:;-]+/, '').trim();
-    const { instruction, exactText } = extractExactPrefix(rest);
-    if (winner.kind === 'group') {
-      return {
-        kind: 'group',
-        group: winner.group!,
-        instruction,
-        exactText,
-        isRespondToRecent: !exactText && isRespondToRecentInstruction(instruction),
-      };
-    }
-    return {
-      kind: 'contact',
-      contact: winner.contact!,
-      handleUsed: `@${winner.handle}`,
-      instruction,
-      exactText,
-    };
-  }
-
-  // 2. Fallback: first token partial match (strictly checks for ambiguity — NEVER guesses!)
+  // 2. Partial first-token match — only when exactly one group fits.
   const spaceIdx = afterAt.search(/\s/);
   const firstToken = (spaceIdx === -1 ? afterAt : afterAt.slice(0, spaceIdx)).toLowerCase();
-  const rest = spaceIdx === -1 ? '' : afterAt.slice(spaceIdx + 1).trim();
-
-  const partialMatches = entries.filter((e) =>
-    e.matchKeys.some((k) => k.startsWith(firstToken) || k.includes(firstToken))
-  );
-
-  if (partialMatches.length === 0) {
-    return { kind: 'not_found', query: firstToken };
-  }
-  if (partialMatches.length > 1) {
-    return {
-      kind: 'ambiguous',
-      query: firstToken,
-      candidates: partialMatches.map((m) => ({
-        kind: m.kind,
-        label: m.label,
-        handle: m.handle,
-        jid: m.jid,
-      })),
-    };
-  }
-
-  const winner = partialMatches[0];
-  const { instruction, exactText } = extractExactPrefix(rest);
-  if (winner.kind === 'group') {
-    return {
-      kind: 'group',
-      group: winner.group!,
-      instruction,
-      exactText,
-      isRespondToRecent: !exactText && isRespondToRecentInstruction(instruction),
-    };
-  }
-  return {
-    kind: 'contact',
-    contact: winner.contact!,
-    handleUsed: `@${winner.handle}`,
-    instruction,
-    exactText,
-  };
+  const rest = spaceIdx === -1 ? '' : afterAt.slice(spaceIdx + 1);
+  const partial = activeGroups.filter((g) => keysOf(g).some((k) => k.includes(firstToken)));
+  if (partial.length === 0) return { kind: 'not_found', query: firstToken };
+  if (partial.length > 1) return { kind: 'ambiguous', query: firstToken, candidates: partial.map(candidate) };
+  return toGroupTarget(partial[0], rest);
 }

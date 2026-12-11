@@ -6,10 +6,6 @@ import {
   type WhatsAppTransport,
 } from '../src/whatsapp/gateway.js';
 import { HumanResponder } from '../src/whatsapp/responder.js';
-import {
-  parseSelfChatCommand,
-  SELF_CHAT_BOT_PREFIX,
-} from '../src/whatsapp/selfChatBridge.js';
 
 describe('WhatsApp Single-Group Isolation & Routing', () => {
   const targetGroup = '120363011111111111@g.us';
@@ -92,28 +88,6 @@ describe('WhatsApp Single-Group Isolation & Routing', () => {
         sentMessageIds: sent,
       })
     ).toEqual({ kind: 'member_group_message' });
-  });
-
-  it('handles self-chat quick-approve commands safely without touching personal notes', () => {
-    expect(parseSelfChatCommand('buy groceries tonight')).toBeNull();
-    expect(parseSelfChatCommand(`${SELF_CHAT_BOT_PREFIX} Approval #4`)).toBeNull();
-    expect(parseSelfChatCommand('ok 14')).toEqual({
-      type: 'approve_send',
-      approvalId: 14,
-      customReply: undefined,
-    });
-    expect(parseSelfChatCommand('approve #14 Thanks Rahul, logged for Friday payout.')).toEqual({
-      type: 'approve_send',
-      approvalId: 14,
-      customReply: 'Thanks Rahul, logged for Friday payout.',
-    });
-    expect(parseSelfChatCommand('silent 7')).toEqual({ type: 'approve_silent', approvalId: 7 });
-    expect(parseSelfChatCommand('no 9 duplicate bill')).toEqual({
-      type: 'reject',
-      approvalId: 9,
-      reason: 'duplicate bill',
-    });
-    expect(parseSelfChatCommand('pending')).toEqual({ type: 'pending' });
   });
 
   it('HumanResponder cancels delayed ack on fast task and sends single ack on slow/paused task', async () => {

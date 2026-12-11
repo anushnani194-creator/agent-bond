@@ -1,13 +1,9 @@
 import { EventEmitter } from 'node:events';
-import { isWithinWorkingHours, RuntimeControlPlane } from '../control/runtimeState.js';
+import type { AgentProvider, RuntimeControlPlane } from '../control/runtimeState.js';
 import { resolveOwnerAtCommand } from '../control/targetResolver.js';
-import {
-  evaluateThreeTierPolicy,
-  matchRestrictedTopicPreClaude,
-} from '../control/threeTierPolicy.js';
 import { saveAttachmentBuffer } from '../media/downloader.js';
 import { transcribeVoiceNote, type TranscriberOptions } from '../media/transcriber.js';
-import type { BondDatabase } from '../storage/db.js';
+import type { BondDatabase, PermissionRequestRecord } from '../storage/db.js';
 import { searchAllActiveGroupsForOwner, searchGroupHistory } from '../storage/historySearch.js';
 import type {
   ActivityLogRecord,
@@ -27,35 +23,19 @@ import {
   type WhatsAppTransport,
 } from '../whatsapp/gateway.js';
 import { HumanResponder } from '../whatsapp/responder.js';
-import {
-  formatGroupsSummary,
-  formatJobsSummary,
-  formatOvernightSummary,
-  formatPendingSummary,
-  formatSelfChatApprovalPing,
-  formatSelfChatHelp,
-  parseSelfChatCommand,
-  SELF_CHAT_BOT_PREFIX,
-} from '../whatsapp/selfChatBridge.js';
-import {
-  buildCompactMemoryDigest,
-  discoverWorkspaceAssets,
-  type AgentBrain,
-} from './claudeRunner.js';
+import { allowTools, describeTool } from './agentSettings.js';
+import type { AgentBrain, AgentResult, AgentRunContext } from './brain.js';
 import { SequentialQueue } from './queue.js';
-import { isOwnerLearningSignal, triageGroupMessage } from './triage.js';
+import { triageGroupMessage } from './triage.js';
 
 export interface OrchestratorDeps {
   config: AppConfig;
   db: BondDatabase;
   transport: WhatsAppTransport;
   brain: AgentBrain;
+  runtimeState: RuntimeControlPlane;
   getTranscriberOptions: () => TranscriberOptions;
-  getClaudeBin: () => string;
   onDataChanged?: () => Promise<void> | void;
-  // v2 optional extensions (auto-instantiated with sensible defaults if omitted)
-  runtimeState?: RuntimeControlPlane;
-  onRunScheduledJob?: (jobId: number) => Promise<string>;
 }
 
 export interface OwnerCommandResult {
@@ -63,15 +43,48 @@ export interface OwnerCommandResult {
   replyText: string;
   action?: string;
   targetJid?: string;
-  ambiguousChoices?: Array<{ index: number; label: string; kind: 'group' | 'contact' }>;
+  ambiguousChoices?: Array<{ index: number; label: string }>;
+  /** Set when an @group command produced a draft for the Owner to review before sending. */
+  approvalId?: number;
+  /** Set when the agent needs the Owner's OK to use a tool before it can answer. */
+  permissionRequestId?: number;
 }
+
+/** Approval reason marking a web-chat @group draft (shown inline in Chat, not in Needs me). */
+export const OWNER_PREVIEW_REASON = 'Owner command preview';
+
+export type PermissionDecision = 'allow_once' | 'allow_always' | 'deny';
 
 interface BurstBufferEntry {
   timer: NodeJS.Timeout;
   messages: GroupMessageRecord[];
   group: SyncedGroupRecord | null;
+  directlyAddressed: boolean;
 }
 
+interface TaskOptions {
+  group?: SyncedGroupRecord | null;
+  ownerInstruction?: string;
+  directlyAddressed?: boolean;
+  /** Always hold the reply for the Owner (web @group drafts, "approval first" schedules). */
+  forceApproval?: boolean;
+  /** Send without asking (Owner's own `!bond` summons, "send directly" schedules). */
+  sendDirect?: boolean;
+  /** Web-chat @group draft: shown inline in Chat instead of in Needs me. */
+  ownerPreview?: boolean;
+}
+
+interface AckHandle {
+  cancel: () => void;
+  triggerNow: () => Promise<boolean>;
+}
+
+const NO_ACK: AckHandle = { cancel: () => {}, triggerNow: async () => false };
+
+/**
+ * Agent Bond's core loop: WhatsApp message in → decide whether the agent should look at it →
+ * run the CLI brain → send the reply, hold it for the Owner, or ask the Owner for a tool permission.
+ */
 export class AgentOrchestrator extends EventEmitter {
   public readonly queue = new SequentialQueue();
   public readonly responder: HumanResponder;
@@ -81,87 +94,169 @@ export class AgentOrchestrator extends EventEmitter {
   constructor(private readonly deps: OrchestratorDeps) {
     super();
     this.responder = new HumanResponder(deps.transport, deps.db);
-    this.runtimeState = deps.runtimeState ?? new RuntimeControlPlane(deps.db);
+    this.runtimeState = deps.runtimeState;
   }
 
-  public log(
-    level: ActivityLogRecord['level'],
-    category: string,
-    message: string,
-    meta?: unknown
-  ): ActivityLogRecord {
+  public log(level: ActivityLogRecord['level'], category: string, message: string, meta?: unknown): ActivityLogRecord {
     const rec = this.deps.db.addLog(level, category, message, meta);
     this.emit('log', rec);
     return rec;
   }
 
-  /**
-   * Syncs WhatsApp groups & contacts into SQLite (auto on QR connect + on Live Sync Button click)
-   * without overwriting existing group settings.
-   */
-  public async syncDirectoryFromTransport(): Promise<DirectorySyncResult> {
-    if (!this.deps.transport.syncGroupsAndContacts) {
-      const fallbackGroups = await this.deps.transport.listGroups();
-      for (const g of fallbackGroups) {
-        this.deps.db.upsertSyncedGroup({
-          jid: g.jid,
-          subject: g.subject,
-          participantCount: g.participantCount,
-        });
-      }
-      this.refreshTransportActiveGroups();
-      return {
-        groups: fallbackGroups.map((g) => ({
-          jid: g.jid,
-          subject: g.subject,
-          participantCount: g.participantCount,
-          participants: [],
-        })),
-        contacts: [],
-        syncedAt: new Date().toISOString(),
-      };
-    }
+  private syncInFlight: Promise<DirectorySyncResult> | null = null;
+  private persistChain: Promise<unknown> = Promise.resolve();
 
-    const result = await this.deps.transport.syncGroupsAndContacts();
-    this.persistDirectorySyncResult(result);
-    return result;
+  /** Setting key holding the ISO time of the last successful full directory sync. */
+  public static readonly LAST_FULL_SYNC_KEY = 'directory_last_full_sync_at';
+  /** A reconnect only triggers a new full sync if the last one is older than this. */
+  public static readonly FULL_SYNC_MAX_AGE_MS = 6 * 60 * 60 * 1000;
+
+  public getLastFullDirectorySyncAt(): string | null {
+    return this.deps.db.getSetting(AgentOrchestrator.LAST_FULL_SYNC_KEY);
   }
 
-  public persistDirectorySyncResult(result: DirectorySyncResult): void {
-    for (const g of result.groups) {
-      this.deps.db.upsertSyncedGroup({
-        jid: g.jid,
-        subject: g.subject,
-        participantCount: g.participantCount,
-      });
-      for (const p of g.participants) {
-        if (!p.jid) continue;
-        this.deps.db.upsertSyncedContact({
-          jid: p.jid,
-          phone: p.phone ?? undefined,
-          displayName: p.displayName || p.phone || p.jid.split('@')[0],
-          groupJid: g.jid,
-        });
+  /**
+   * Syncs WhatsApp groups & contacts into SQLite (manual Sync button, /sync command, and
+   * auto-sync when a connection opens and the directory is stale) without overwriting
+   * existing group settings. Concurrent calls share one in-flight sync.
+   */
+  public async syncDirectoryFromTransport(): Promise<DirectorySyncResult> {
+    if (this.syncInFlight) return this.syncInFlight;
+    this.syncInFlight = (async () => {
+      if (!this.deps.transport.syncGroupsAndContacts) {
+        const fallbackGroups = await this.deps.transport.listGroups();
+        const result: DirectorySyncResult = {
+          groups: fallbackGroups.map((g) => ({
+            jid: g.jid,
+            subject: g.subject,
+            participantCount: g.participantCount,
+            participants: [],
+          })),
+          contacts: [],
+          syncedAt: new Date().toISOString(),
+        };
+        await this.persistDirectorySyncResult(result, { full: true });
+        return result;
       }
-    }
 
-    for (const c of result.contacts) {
-      if (!c.jid) continue;
-      this.deps.db.upsertSyncedContact({
-        jid: c.jid,
-        phone: c.phone ?? undefined,
-        displayName: c.displayName,
-        groupJid: c.groupJid ?? undefined,
+      const result = await this.deps.transport.syncGroupsAndContacts();
+      await this.persistDirectorySyncResult(result, { full: result.groups.length > 0 });
+      return result;
+    })();
+    try {
+      return await this.syncInFlight;
+    } finally {
+      this.syncInFlight = null;
+    }
+  }
+
+  /**
+   * Called when WhatsApp (re)connects. Only runs a full sync when the directory is empty
+   * or stale; a flapping connection must never trigger a full sync on every reconnect.
+   */
+  public async autoSyncDirectoryIfStale(nowMs = Date.now()): Promise<boolean> {
+    const last = this.getLastFullDirectorySyncAt();
+    const lastMs = last ? Date.parse(last) : NaN;
+    const hasGroups = this.deps.db.listSyncedGroups().length > 0;
+    if (hasGroups && Number.isFinite(lastMs) && nowMs - lastMs < AgentOrchestrator.FULL_SYNC_MAX_AGE_MS) {
+      return false;
+    }
+    await this.syncDirectoryFromTransport();
+    return true;
+  }
+
+  /**
+   * Persists a directory sync in small transactional chunks, yielding to the event loop
+   * between chunks so the WhatsApp socket keep-alive (and the web server) never stall.
+   * Each contact is written once even if it appears in many groups.
+   */
+  public persistDirectorySyncResult(
+    result: DirectorySyncResult,
+    options: { full?: boolean; quiet?: boolean } = {}
+  ): Promise<{ groups: number; inserted: number; updated: number; unchanged: number }> {
+    const run = () => this.persistDirectoryNow(result, options);
+    // Serialize persists so overlapping syncs never interleave their chunks.
+    const next = this.persistChain.then(run, run);
+    this.persistChain = next.catch(() => undefined);
+    return next;
+  }
+
+  private async persistDirectoryNow(
+    result: DirectorySyncResult,
+    options: { full?: boolean; quiet?: boolean }
+  ): Promise<{ groups: number; inserted: number; updated: number; unchanged: number }> {
+    const totals = { groups: 0, inserted: 0, updated: 0, unchanged: 0 };
+    if (result.groups.length === 0 && result.contacts.length === 0) {
+      return totals;
+    }
+    const started = Date.now();
+    const yieldToLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+    const db = this.deps.db;
+
+    // Merge participants across all groups + standalone contacts: one row write per person.
+    const merged = new Map<string, { jid: string; phone?: string | null; displayName?: string | null; groupJids: string[] }>();
+    const isFallbackName = (name: string | null | undefined, jid: string, phone?: string | null) =>
+      !name || name === phone || name === jid.split('@')[0] || name === 'Member';
+    const mergeOne = (jid: string, phone: string | null | undefined, name: string | null | undefined, groupJid?: string | null) => {
+      if (!jid) return;
+      const entry = merged.get(jid) ?? { jid, phone, displayName: null, groupJids: [] };
+      if (!entry.phone && phone) entry.phone = phone;
+      // Take the first name seen, but let a real name replace a phone-number fallback.
+      const candidate = name?.trim();
+      if (
+        candidate &&
+        (!entry.displayName ||
+          (isFallbackName(entry.displayName, jid, entry.phone) && !isFallbackName(candidate, jid, phone)))
+      ) {
+        entry.displayName = candidate;
+      }
+      if (groupJid && !entry.groupJids.includes(groupJid)) entry.groupJids.push(groupJid);
+      merged.set(jid, entry);
+    };
+    for (const g of result.groups) {
+      for (const p of g.participants) mergeOne(p.jid, p.phone, p.displayName, g.jid);
+    }
+    for (const c of result.contacts) mergeOne(c.jid, c.phone, c.displayName, c.groupJid);
+
+    const GROUP_CHUNK = 200;
+    for (let i = 0; i < result.groups.length; i += GROUP_CHUNK) {
+      const chunk = result.groups.slice(i, i + GROUP_CHUNK);
+      db.transaction(() => {
+        for (const g of chunk) {
+          db.upsertSyncedGroup({ jid: g.jid, subject: g.subject, participantCount: g.participantCount });
+        }
       });
+      totals.groups += chunk.length;
+      await yieldToLoop();
     }
 
-    this.refreshTransportActiveGroups();
-    this.log(
-      'info',
-      'sync',
-      `Synced ${result.groups.length} WhatsApp group(s) and ${result.contacts.length} contact(s).`
-    );
-    this.emit('directory_synced', result);
+    const CONTACT_CHUNK = 1000;
+    const contacts = [...merged.values()];
+    for (let i = 0; i < contacts.length; i += CONTACT_CHUNK) {
+      const chunk = contacts.slice(i, i + CONTACT_CHUNK);
+      const r = db.transaction(() => db.bulkUpsertSyncedContacts(chunk));
+      totals.inserted += r.inserted;
+      totals.updated += r.updated;
+      totals.unchanged += r.unchanged;
+      await yieldToLoop();
+    }
+
+    if (options.full) {
+      db.setSetting(AgentOrchestrator.LAST_FULL_SYNC_KEY, result.syncedAt || new Date().toISOString());
+    }
+    if (result.groups.length > 0) {
+      this.refreshTransportActiveGroups();
+    }
+    if (!options.quiet) {
+      this.log(
+        'info',
+        'sync',
+        `Synced ${result.groups.length} WhatsApp group(s) and ${contacts.length} contact(s) ` +
+          `(${totals.inserted} new, ${totals.updated} updated) in ${Date.now() - started}ms.`
+      );
+      this.emit('directory_synced', result);
+    }
+    return totals;
   }
 
   public refreshTransportActiveGroups(): void {
@@ -174,263 +269,116 @@ export class AgentOrchestrator extends EventEmitter {
     }
   }
 
-  public async handleRoutedMessage(
-    route: MessageRoute,
-    msg: IncomingNormalizedMessage
-  ): Promise<void> {
+
+  // ------------------------------------------------------------------ incoming WhatsApp messages
+
+  public async handleRoutedMessage(route: MessageRoute, msg: IncomingNormalizedMessage): Promise<void> {
     if (route.kind === 'ignored') return;
-
-    if (route.kind === 'self_chat_command') {
-      await this.handleSelfChatIncoming(msg.body);
-      return;
-    }
-
-    // Strict Blackout Pause check: ignore incoming messages completely if Owner enabled Strict Blackout
-    const control = this.runtimeState.getSnapshot();
-    if (control.masterPaused && control.strictBlackoutPause) {
-      this.log('debug', 'control', 'Strict Blackout Pause active — dropped incoming group message.', {
-        groupJid: msg.remoteJid,
-        waMessageId: msg.waMessageId,
-      });
-      return;
-    }
-
     if (route.kind === 'owner_group_message') {
       await this.handleOwnerGroupMessage(msg);
       return;
     }
-
     await this.handleMemberGroupMessage(msg);
   }
 
   /**
-   * Owner manual messages in any active WhatsApp group:
-   * - Always stored in that group's isolated memory (`role: 'owner'`)
-   * - Flags pending approvals to prevent double-reply
-   * - Captures standing rules/corrections into feedback_log
-   * - Only summons Agent Bond if explicitly prefixed with ownerTriggerPrefix (default `!bond `)
+   * The Owner's own messages in a group: stored as context, and they stop pending drafts for that
+   * group from double-replying. `!bond <instruction>` summons the agent right there.
    */
   private async handleOwnerGroupMessage(msg: IncomingNormalizedMessage): Promise<void> {
     const saved = await this.persistMessageWithMedia(msg, 'owner');
-    const flagged = this.deps.db.markPendingApprovalsOwnerReplied(msg.remoteJid);
-
-    if (flagged > 0) {
-      this.log(
-        'info',
-        'owner',
-        `Owner replied manually in group; flagged ${flagged} pending approval(s) to prevent double-reply.`,
-        { messageId: saved.id }
-      );
+    if (this.deps.db.markPendingApprovalsOwnerReplied(msg.remoteJid) > 0) {
+      this.log('info', 'owner', 'You replied in the group yourself — pending drafts there are marked so they are not sent twice.');
       this.emit('approval_updated');
     }
-
-    const effectiveText = (saved.transcript || saved.body).trim();
     this.emit('message_recorded', saved);
 
     const prefix = this.runtimeState.getOwnerTriggerPrefix();
-    const escapedPrefix = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const summonMatch = new RegExp(`^${escapedPrefix}\\s+([\\s\\S]+)$`, 'i').exec(effectiveText);
-    if (summonMatch) {
-      const instruction = summonMatch[1].trim();
-      const group = this.deps.db.getSyncedGroup(saved.groupJid);
-      if (this.runtimeState.isMasterPaused()) {
-        this.log('warn', 'control', `Ignored ${prefix} summon because Master Pause is ON.`, {
-          groupJid: saved.groupJid,
-        });
-        return;
-      }
-      const task = this.deps.db.createTask({
-        messageId: saved.id,
-        waMessageId: saved.waMessageId,
-        groupJid: saved.groupJid,
-        status: 'queued',
-      });
-      this.log('info', 'owner', `Owner summoned Agent Bond via ${prefix} in ${group?.subject ?? saved.groupJid}.`);
-      await this.queue.enqueue(`task-${task.id}`, async () => {
-        await this.processTask(task.id, saved, {
-          group,
-          ownerInstruction: instruction,
-          forceAutoIfNotRestricted: true,
-        });
-      });
-      return;
-    }
+    const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const summon = new RegExp(`^${escaped}\\s+([\\s\\S]+)$`, 'i').exec((saved.transcript || saved.body).trim());
+    if (!summon || this.runtimeState.isMasterPaused()) return;
 
-    if (isOwnerLearningSignal(effectiveText)) {
-      this.deps.db.addFeedback({
-        source: 'owner_group_message',
-        messageId: saved.id,
-        afterText: effectiveText,
-        note: 'Captured authoritative Owner instruction/decision from group chat.',
-      });
-      this.log('info', 'learning', 'Captured Owner standing rule from group message.', {
-        messageId: saved.id,
-      });
-    } else {
-      this.log('debug', 'memory', 'Recorded Owner group message into memory (no reply triggered).', {
-        messageId: saved.id,
-      });
-    }
+    const group = this.deps.db.getSyncedGroup(saved.groupJid);
+    const task = this.deps.db.createTask({ messageId: saved.id, waMessageId: saved.waMessageId, groupJid: saved.groupJid, status: 'queued' });
+    this.log('info', 'owner', `You summoned the agent with ${prefix} in ${group?.subject ?? saved.groupJid}.`);
+    await this.queue.enqueue(`task-${task.id}`, () =>
+      this.processTask(task.id, saved, { group, ownerInstruction: summon[1].trim(), sendDirect: true })
+    );
   }
 
   private async handleMemberGroupMessage(msg: IncomingNormalizedMessage): Promise<void> {
-    // 1. ALWAYS Silent-Sync & pre-transcribe voice notes into that group's isolated memory!
+    // Always store (and transcribe) so the agent has the full conversation later.
     const saved = await this.persistMessageWithMedia(msg, 'member');
     this.emit('message_recorded', saved);
 
     const group = this.deps.db.getSyncedGroup(saved.groupJid);
-    const control = this.runtimeState.getSnapshot();
+    if (this.runtimeState.isMasterPaused() || group?.isPaused) return;
 
-    // 2. If Master Pause OR per-group Pause is ON -> Silent Sync only (0 Claude calls, 0 replies)
-    if (control.masterPaused || group?.isPaused) {
-      this.log('debug', 'control', 'Silent-synced message while paused (0 Claude calls, 0 replies).', {
-        groupJid: saved.groupJid,
-        messageId: saved.id,
-      });
-      return;
-    }
-
-    // 3. Mention-Only default trigger check (if group exists in synced_groups and is mention_only)
-    const effectiveTriggerMode = group ? group.triggerMode : 'all_work';
     const ownJid = this.deps.transport.getOwnJid();
-    const aliases = group ? [group.handle, 'bond', 'agentbond'] : ['bond', 'agentbond'];
     const detected = detectMentionOrReply({
       body: saved.body,
       mentionedJids: msg.mentionedJids,
       quotedParticipantJid: msg.quotedParticipantJid,
       ownJids: ownJid ? [ownJid] : [],
-      aliases,
+      aliases: group ? [group.handle, 'bond', 'agentbond'] : ['bond', 'agentbond'],
     });
     const isMentioned = Boolean(msg.isMentioned || detected.isMentioned);
-    const isReplyToOwner = Boolean(
-      (group ? group.replyToOwnerTriggers : true) && (msg.isReplyToOwner || detected.isReplyToOwner)
-    );
+    const isReplyToOwner = Boolean((group ? group.replyToOwnerTriggers : true) && (msg.isReplyToOwner || detected.isReplyToOwner));
+    const directlyAddressed = isMentioned || isReplyToOwner;
 
-    if (effectiveTriggerMode === 'mention_only' && !isMentioned && !isReplyToOwner) {
-      this.log('debug', 'triage', 'Silent-synced unmentioned group message (Mention-Only mode).', {
-        groupJid: saved.groupJid,
-        messageId: saved.id,
-      });
-      return;
-    }
+    if ((group?.triggerMode ?? 'all_work') === 'mention_only' && !directlyAddressed) return;
 
-    // 4. Lightweight zero-token pre-filter (bypassed when explicitly mentioned or replied to Owner)
-    const triage = triageGroupMessage({
-      mediaType: saved.mediaType,
-      body: saved.body,
-      transcript: saved.transcript,
-    });
-
-    if (!isMentioned && !isReplyToOwner && !triage.invokeClaude) {
-      this.log('debug', 'triage', `Skipped casual group message (${triage.reason}).`, {
-        messageId: saved.id,
-        sender: saved.senderName,
-      });
-      return;
-    }
-
-    // 5. Working Hours / Sleep Silence check -> Queue into "While You Slept" Inbox (100% silent in WhatsApp)
-    const effectiveSchedule = this.runtimeState.getEffectiveWorkingHours(group);
-    if (!isWithinWorkingHours(effectiveSchedule)) {
-      const preview = (saved.transcript || saved.body || `[${saved.mediaType}]`).slice(0, 280);
-      const item = this.deps.db.addOvernightItem({
-        messageId: saved.id,
-        groupJid: saved.groupJid,
-        waMessageId: saved.waMessageId,
-        senderName: saved.senderName,
-        preview,
-      });
-      this.log('info', 'sleep', `Queued overnight message #${item.id} from ${saved.senderName} (silent during sleep).`, {
-        overnightId: item.id,
-        groupJid: saved.groupJid,
-      });
-      this.emit('overnight_created', item);
-      return;
-    }
-
-    // 6. Message-Burst Debounce (~6s default; 0ms when disabled or in fast unit tests)
-    const debounceMs = Math.max(0, control.debounceMs);
-    if (debounceMs === 0) {
-      await this.enqueueMemberTask(saved, group);
-      return;
-    }
-
+    // Cheap pre-filter: "ok", "thanks", stickers… never cost an agent run unless the agent was addressed.
+    const triage = triageGroupMessage({ mediaType: saved.mediaType, body: saved.body, transcript: saved.transcript });
     const burstKey = `${saved.groupJid}::${saved.senderJid}`;
-    const existing = this.burstBuffers.get(burstKey);
+    // A short follow-up ("for March please") belongs to the sender's open burst, so keep it.
+    if (!directlyAddressed && !triage.invokeClaude && !this.burstBuffers.has(burstKey)) {
+      this.log('debug', 'triage', `Skipped casual message (${triage.reason}).`, { messageId: saved.id });
+      return;
+    }
+
+    // Bundle rapid-fire messages from one sender into a single agent run.
+    const debounceMs = Math.max(0, this.runtimeState.getDebounceMs());
+    if (debounceMs === 0) {
+      await this.enqueueMemberTask(saved, group, directlyAddressed);
+      return;
+    }
+    const key = burstKey;
+    const existing = this.burstBuffers.get(key);
     if (existing) {
       clearTimeout(existing.timer);
       existing.messages.push(saved);
-      existing.timer = setTimeout(() => {
-        void this.flushBurst(burstKey);
-      }, debounceMs);
+      existing.directlyAddressed ||= directlyAddressed;
+      existing.timer = setTimeout(() => void this.flushBurst(key), debounceMs);
     } else {
-      const timer = setTimeout(() => {
-        void this.flushBurst(burstKey);
-      }, debounceMs);
-      this.burstBuffers.set(burstKey, { timer, messages: [saved], group });
+      this.burstBuffers.set(key, {
+        timer: setTimeout(() => void this.flushBurst(key), debounceMs),
+        messages: [saved],
+        group,
+        directlyAddressed,
+      });
     }
   }
 
   public async flushAllBursts(): Promise<void> {
-    const keys = Array.from(this.burstBuffers.keys());
-    for (const key of keys) {
-      await this.flushBurst(key);
-    }
+    for (const key of Array.from(this.burstBuffers.keys())) await this.flushBurst(key);
   }
 
-  private async flushBurst(burstKey: string): Promise<void> {
-    const entry = this.burstBuffers.get(burstKey);
+  private async flushBurst(key: string): Promise<void> {
+    const entry = this.burstBuffers.get(key);
     if (!entry) return;
     clearTimeout(entry.timer);
-    this.burstBuffers.delete(burstKey);
-
+    this.burstBuffers.delete(key);
     const last = entry.messages[entry.messages.length - 1];
-    const combinedBody = entry.messages
-      .map((m) => m.body)
-      .filter(Boolean)
-      .join('\n');
-    const combinedTranscript = entry.messages
-      .map((m) => m.transcript)
-      .filter(Boolean)
-      .join('\n');
-
-    const bundled: GroupMessageRecord = {
-      ...last,
-      body: combinedBody || last.body,
-      transcript: combinedTranscript || last.transcript,
-    };
-
-    if (entry.messages.length > 1) {
-      this.log(
-        'info',
-        'debounce',
-        `Bundled ${entry.messages.length} rapid burst messages from ${last.senderName} into 1 Claude call.`
-      );
-    }
-
-    await this.enqueueMemberTask(bundled, entry.group);
+    const join = (pick: (m: GroupMessageRecord) => string | null) => entry.messages.map(pick).filter(Boolean).join('\n');
+    const bundled: GroupMessageRecord = { ...last, body: join((m) => m.body) || last.body, transcript: join((m) => m.transcript) || last.transcript };
+    await this.enqueueMemberTask(bundled, entry.group, entry.directlyAddressed);
   }
 
-  private async enqueueMemberTask(
-    saved: GroupMessageRecord,
-    group: SyncedGroupRecord | null
-  ): Promise<void> {
-    const task = this.deps.db.createTask({
-      messageId: saved.id,
-      waMessageId: saved.waMessageId,
-      groupJid: saved.groupJid,
-      status: 'queued',
-    });
-
-    this.log('info', 'queue', `Queued task #${task.id} from ${saved.senderName}.`, {
-      taskId: task.id,
-      groupJid: saved.groupJid,
-      mediaType: saved.mediaType,
-    });
-
-    await this.queue.enqueue(`task-${task.id}`, async () => {
-      await this.processTask(task.id, saved, { group });
-    });
+  private async enqueueMemberTask(saved: GroupMessageRecord, group: SyncedGroupRecord | null, directlyAddressed = false): Promise<void> {
+    const task = this.deps.db.createTask({ messageId: saved.id, waMessageId: saved.waMessageId, groupJid: saved.groupJid, status: 'queued' });
+    this.log('info', 'queue', `Looking at a message from ${saved.senderName}.`, { taskId: task.id, groupJid: saved.groupJid });
+    await this.queue.enqueue(`task-${task.id}`, () => this.processTask(task.id, saved, { group, directlyAddressed }));
   }
 
   private async persistMessageWithMedia(
@@ -500,992 +448,265 @@ export class AgentOrchestrator extends EventEmitter {
     });
   }
 
-  private async processTask(
-    taskId: number,
-    message: GroupMessageRecord,
-    opts?: {
-      group?: SyncedGroupRecord | null;
-      ownerInstruction?: string;
-      forceAutoIfNotRestricted?: boolean;
-      forceApprovalFirst?: boolean;
-    }
-  ): Promise<void> {
+
+  // ------------------------------------------------------------------ running the agent
+
+  private buildGroupContext(message: GroupMessageRecord, group: SyncedGroupRecord | null, opts: TaskOptions): AgentRunContext {
+    const query = [message.body, message.transcript, opts.ownerInstruction].filter(Boolean).join(' ');
+    return {
+      message,
+      recentHistory: this.deps.db.getRecentMessages(message.groupJid, 20),
+      historySearchHits: query ? searchGroupHistory(this.deps.db, message.groupJid, query, 6) : [],
+      groupName: group?.subject,
+      groupTone: group?.toneInstructions || undefined,
+      ownerInstruction: opts.ownerInstruction,
+      directlyAddressed: opts.directlyAddressed,
+    };
+  }
+
+  private async processTask(taskId: number, message: GroupMessageRecord, opts: TaskOptions = {}): Promise<void> {
     if (this.runtimeState.isMasterPaused()) {
-      this.deps.db.updateTask(taskId, {
-        status: 'ignored',
-        internalNotes: 'Cancelled before start because Master Pause is active.',
-        finishedAt: new Date().toISOString(),
-      });
+      this.finishTask(taskId, 'ignored', { internalNotes: 'Agent was paused.' });
       return;
     }
+    const group = opts.group ?? this.deps.db.getSyncedGroup(message.groupJid);
+    this.deps.db.updateTask(taskId, { status: 'processing', startedAt: new Date().toISOString() });
 
-    const group = opts?.group ?? this.deps.db.getSyncedGroup(message.groupJid);
-    const rules = this.deps.db.listPermissionRules(message.groupJid);
-    const combinedText = [message.body, message.transcript, opts?.ownerInstruction]
-      .filter(Boolean)
-      .join(' ');
-
-    // Pre-Claude Restricted Topic Gate: stay 100% SILENT in group + alert Owner privately!
-    const preRestricted = matchRestrictedTopicPreClaude(combinedText, rules);
-    if (preRestricted) {
-      const alert = this.deps.db.addRestrictedAlert({
-        messageId: message.id,
-        groupJid: message.groupJid,
-        senderName: message.senderName,
-        matchedRule: `topic:${preRestricted.pattern}`,
-        excerpt: combinedText,
-      });
-      this.deps.db.updateTask(taskId, {
-        status: 'ignored',
-        internalNotes: `Blocked by RESTRICTED rule: topic:${preRestricted.pattern}`,
-        finishedAt: new Date().toISOString(),
-      });
-      this.log(
-        'warn',
-        'restricted',
-        `Blocked restricted topic (${preRestricted.pattern}) in ${group?.subject ?? message.groupJid}; stayed silent in group.`,
-        { alertId: alert.id }
-      );
-      this.emit('restricted_alert', alert);
-      await this.notifyOwner(
-        `${SELF_CHAT_BOT_PREFIX} RESTRICTED Alert #${alert.id} in ${group?.subject ?? message.groupJid} (from ${alert.senderName})\nRule: ${alert.matchedRule}\nMessage: "${alert.excerpt.slice(0, 140)}"\nStayed 100% silent in the group.`
-      );
-      return;
-    }
-
-    this.deps.db.updateTask(taskId, {
-      status: 'processing',
-      startedAt: new Date().toISOString(),
-    });
-
-    const delayedAck = this.responder.startDelayedAck({
-      groupJid: message.groupJid,
-      quotedWaMessageId: message.waMessageId,
-      delayMs: this.deps.config.ackDelayMs,
-      ackMessage: this.deps.config.ackMessage,
-      sendTypingIndicator: this.deps.config.sendTypingIndicator,
-      onAckSent: () => {
-        this.deps.db.updateTask(taskId, { ackSent: true });
-        this.log('info', 'responder', `Sent human "working on it" ack for task #${taskId}.`);
-      },
-    });
+    // Members who wait long get a short human "checking on this" (the Owner never does).
+    const ack: AckHandle = opts.ownerInstruction
+      ? NO_ACK
+      : this.responder.startDelayedAck({
+          groupJid: message.groupJid,
+          quotedWaMessageId: message.waMessageId,
+          delayMs: this.deps.config.ackDelayMs,
+          ackMessage: this.deps.config.ackMessage,
+          sendTypingIndicator: this.deps.config.sendTypingIndicator,
+          onAckSent: () => this.deps.db.updateTask(taskId, { ackSent: true }),
+        });
 
     try {
-      // Smart Compact Context: strictly isolated to THIS group only
-      const recentHistory = this.deps.db.getRecentMessages(message.groupJid, 20);
-      const searchQuery = [message.body, message.transcript, opts?.ownerInstruction]
-        .filter(Boolean)
-        .join(' ');
-      const historySearchHits = searchQuery
-        ? searchGroupHistory(this.deps.db, message.groupJid, searchQuery, 6)
-        : [];
-      const assets = discoverWorkspaceAssets(this.deps.config.agentWorkspaceDir);
-      const memoryDigest = buildCompactMemoryDigest(this.deps.config.agentWorkspaceDir);
-
-      let availableSkills = assets.skills;
-      if (group?.enabledSkillsJson) {
-        try {
-          const parsed = JSON.parse(group.enabledSkillsJson);
-          if (Array.isArray(parsed) && parsed.length > 0) {
-            availableSkills = assets.skills.filter((s) => parsed.includes(s));
-          }
-        } catch {
-          // ignore malformed JSON
-        }
-      }
-
-      const output = await this.deps.brain.run({
-        message,
-        recentHistory,
-        historySearchHits,
-        availableSkills,
-        memoryFiles: assets.memoryFiles,
-        claudeBin: this.deps.getClaudeBin(),
-        groupName: group?.subject,
-        groupTone: group?.toneInstructions || undefined,
-        memoryDigest: memoryDigest || undefined,
-        ownerInstruction: opts?.ownerInstruction,
-      });
-
-      this.log('info', 'agent', `Claude finished task #${taskId}.`, {
-        skill: output.skill_used,
-        confidence: output.confidence,
-        shouldReply: output.should_reply,
-        requiresApproval: output.requires_approval,
-        internalNotes: output.internal_notes,
-      });
-
-      let duplicateDoc: DocumentRecord | null = null;
-      if (message.attachmentHash) {
-        duplicateDoc = this.deps.db.findDuplicateByHash(message.attachmentHash);
-      }
-      if (
-        !duplicateDoc &&
-        output.extracted_document?.vendor_name &&
-        output.extracted_document?.invoice_number
-      ) {
-        duplicateDoc = this.deps.db.findDuplicateByVendorInvoice(
-          output.extracted_document.vendor_name,
-          output.extracted_document.invoice_number
-        );
-      }
-
-      const ownerRepliedSince =
-        message.role === 'owner'
-          ? false
-          : this.deps.db.hasOwnerRepliedSince(message.groupJid, message.timestampMs);
-
-      const control = this.runtimeState.getSnapshot();
-      const threeTier = evaluateThreeTierPolicy(output, {
-        config: this.deps.config,
-        rules,
-        rawText: combinedText,
-        duplicateDoc,
-        ownerRepliedSince,
-        fullAutoMode: control.fullAutoMode || Boolean(opts?.forceAutoIfNotRestricted),
-      });
-
-      // 1. RESTRICTED tier -> hard block (even in Full Auto!), stay 100% silent in group + alert Owner
-      if (threeTier.decision === 'restricted') {
-        delayedAck.cancel();
-        const alert = this.deps.db.addRestrictedAlert({
-          messageId: message.id,
-          groupJid: message.groupJid,
-          senderName: message.senderName,
-          matchedRule: threeTier.matchedRestrictedRule || 'restricted_policy',
-          excerpt: combinedText,
-        });
-        this.deps.db.updateTask(taskId, {
-          status: 'ignored',
-          skillUsed: output.skill_used,
-          internalNotes: `Blocked by RESTRICTED policy: ${threeTier.reasons.join('; ')}`,
-          finishedAt: new Date().toISOString(),
-        });
-        this.emit('restricted_alert', alert);
-        await this.notifyOwner(
-          `${SELF_CHAT_BOT_PREFIX} RESTRICTED Alert #${alert.id} in ${group?.subject ?? message.groupJid}\nReasons: ${threeTier.reasons.join('; ')}\nStayed 100% silent in group.`
-        );
-        return;
-      }
-
-      // 2. Silent ignore
-      if (threeTier.decision === 'silent_ignore' && !opts?.ownerInstruction) {
-        delayedAck.cancel();
-        if (output.extracted_document) {
-          this.deps.db.insertDocument({
-            messageId: message.id,
-            waMessageId: message.waMessageId,
-            groupJid: message.groupJid,
-            senderName: message.senderName,
-            attachmentPath: message.attachmentPath,
-            attachmentHash: message.attachmentHash,
-            status: 'ignored',
-            extracted: output.extracted_document,
-            confidence: output.confidence,
-            warnings: output.warnings,
-          });
-        }
-        this.deps.db.updateTask(taskId, {
-          status: 'ignored',
-          skillUsed: output.skill_used,
-          internalNotes: output.internal_notes,
-          finishedAt: new Date().toISOString(),
-        });
-        return;
-      }
-
-      // 3. AUTO tier (unless scheduled job explicitly demands approval_first)
-      if (threeTier.decision === 'auto' && !opts?.forceApprovalFirst) {
-        delayedAck.cancel();
-
-        // INSTANT MASTER PAUSE KILL SWITCH CHECK RIGHT BEFORE SENDING TO WHATSAPP!
-        if (this.runtimeState.isMasterPaused()) {
-          this.deps.db.updateTask(taskId, {
-            status: 'ignored',
-            skillUsed: output.skill_used,
-            internalNotes: 'Blocked in-flight WhatsApp reply because Master Pause was activated.',
-            finishedAt: new Date().toISOString(),
-          });
-          this.log('warn', 'control', `Master Pause blocked in-flight reply for task #${taskId}.`);
-          return;
-        }
-
-        if (output.extracted_document && output.extracted_document.is_financial_document) {
-          this.deps.db.insertDocument({
-            messageId: message.id,
-            waMessageId: message.waMessageId,
-            groupJid: message.groupJid,
-            senderName: message.senderName,
-            attachmentPath: message.attachmentPath,
-            attachmentHash: message.attachmentHash,
-            status: 'auto_approved',
-            extracted: output.extracted_document,
-            confidence: output.confidence,
-            warnings: output.warnings,
-          });
-        }
-
-        let sentReply = false;
-        const formattedReply = this.formatGroupReply(output.group_reply, group);
-        if (output.should_reply && formattedReply) {
-          await this.responder.sendGroupReply({
-            groupJid: message.groupJid,
-            text: formattedReply,
-            quotedWaMessageId: message.role === 'member' ? message.waMessageId : undefined,
-            sendTypingIndicator: this.deps.config.sendTypingIndicator,
-          });
-          sentReply = true;
-        }
-
-        this.deps.db.updateTask(taskId, {
-          status: 'completed',
-          skillUsed: output.skill_used,
-          finalReplySent: sentReply,
-          groupReply: formattedReply,
-          internalNotes: output.internal_notes,
-          finishedAt: new Date().toISOString(),
-        });
-        await this.deps.onDataChanged?.();
-        this.emit('task_completed', { taskId, decision: 'auto_approve' });
-        return;
-      }
-
-      // 4. ASK ME tier: hold for Owner review in Approval Inbox (+ Smart Hand-Off ping)
-      const combinedReasons = Array.from(
-        new Set([
-          ...threeTier.reasons,
-          ...(opts?.forceApprovalFirst ? ['Scheduled job configured for Approval First'] : []),
-        ])
-      );
-
-      let docId: number | null = null;
-      if (output.extracted_document && output.extracted_document.is_financial_document) {
-        const doc = this.deps.db.insertDocument({
-          messageId: message.id,
-          waMessageId: message.waMessageId,
-          groupJid: message.groupJid,
-          senderName: message.senderName,
-          attachmentPath: message.attachmentPath,
-          attachmentHash: message.attachmentHash,
-          status: 'pending_approval',
-          extracted: output.extracted_document,
-          confidence: output.confidence,
-          warnings: output.warnings,
-        });
-        docId = doc.id;
-      }
-
-      const approval = this.deps.db.createApproval({
-        taskId,
-        messageId: message.id,
-        documentId: docId,
-        groupJid: message.groupJid,
-        waMessageId: message.waMessageId,
-        senderName: message.senderName,
-        reasons: combinedReasons,
-        draftReply: this.formatGroupReply(output.group_reply, group) ?? '',
-        plannedActions: output.planned_actions,
-        extractedDoc: output.extracted_document,
-      });
-
-      if (ownerRepliedSince) {
-        this.deps.db.markPendingApprovalsOwnerReplied(message.groupJid);
-      }
-
-      if (!ownerRepliedSince && !this.runtimeState.isMasterPaused() && !opts?.forceApprovalFirst) {
-        await delayedAck.triggerNow();
-      } else {
-        delayedAck.cancel();
-      }
-
-      this.deps.db.updateTask(taskId, {
-        status: 'awaiting_approval',
-        skillUsed: output.skill_used,
-        groupReply: output.group_reply,
-        internalNotes: `${output.internal_notes}\nApproval reasons: ${combinedReasons.join('; ')}`.trim(),
-      });
-
-      this.log('warn', 'approval', `Task #${taskId} paused for Owner approval (#${approval.id}).`, {
-        approvalId: approval.id,
-        reasons: combinedReasons,
-      });
-
-      const ping = formatSelfChatApprovalPing(
-        approval,
-        `http://localhost:${this.deps.config.webPort}/#approvals`
-      );
-      await this.notifyOwner(ping);
-
-      await this.deps.onDataChanged?.();
-      this.emit('approval_created', approval);
+      const output = await this.runWithTyping(message.groupJid, this.buildGroupContext(message, group, opts));
+      await this.handleGroupResult(taskId, message, group, output, opts, ack);
     } catch (err) {
-      delayedAck.cancel();
+      ack.cancel();
       const errMsg = err instanceof Error ? err.message : String(err);
-      this.deps.db.updateTask(taskId, {
-        status: 'failed',
-        errorMessage: errMsg,
-        finishedAt: new Date().toISOString(),
-      });
-      this.log('error', 'agent', `Task #${taskId} failed: ${errMsg}`, { taskId });
+      this.finishTask(taskId, 'failed', { errorMessage: errMsg });
+      this.log('error', 'agent', `The agent could not finish: ${errMsg}`, { taskId });
     }
+  }
+
+  /** Shows WhatsApp "typing…" in the group while the CLI thinks. */
+  private async runWithTyping(groupJid: string, context: AgentRunContext): Promise<AgentResult> {
+    const typing = this.deps.config.sendTypingIndicator ? this.responder.startThinkingIndicator(groupJid) : null;
+    try {
+      return await this.deps.brain.run(context);
+    } finally {
+      await typing?.stop();
+    }
+  }
+
+  private finishTask(
+    taskId: number,
+    status: 'completed' | 'ignored' | 'failed',
+    extra: { internalNotes?: string; errorMessage?: string; groupReply?: string | null; finalReplySent?: boolean; skillUsed?: string | null } = {}
+  ): void {
+    this.deps.db.updateTask(taskId, { status, ...extra, finishedAt: new Date().toISOString() });
+  }
+
+  private async handleGroupResult(
+    taskId: number,
+    message: GroupMessageRecord,
+    group: SyncedGroupRecord | null,
+    output: AgentResult,
+    opts: TaskOptions,
+    ack: AckHandle
+  ): Promise<void> {
+    this.log('info', 'agent', `Agent finished (${output.meta?.provider ?? 'agent'}).`, {
+      taskId,
+      skill: output.skill_used,
+      shouldReply: output.should_reply,
+      requiresApproval: output.requires_approval,
+      notes: output.internal_notes,
+    });
+
+    // 1. The CLI refused a tool that isn't allowed yet → ask the Owner, resume afterwards.
+    const blocked = output.meta?.permissionRequests ?? [];
+    if (blocked.length > 0 && output.meta?.sessionId) {
+      const req = this.createPermissionRequest(output, 'group', { groupJid: message.groupJid, taskId, messageId: message.id });
+      this.deps.db.updateTask(taskId, { status: 'awaiting_approval', internalNotes: `Waiting for permission #${req.id}` });
+      await ack.triggerNow();
+      return;
+    }
+
+    const doc = this.saveDocument(message, output);
+    const reply = this.formatGroupReply(output.group_reply, group);
+    if (!output.should_reply || !reply) {
+      ack.cancel();
+      this.finishTask(taskId, 'ignored', { internalNotes: output.internal_notes, skillUsed: output.skill_used });
+      if (doc) this.deps.db.updateDocumentStatus(doc.id, 'ignored');
+      await this.deps.onDataChanged?.();
+      return;
+    }
+
+    const ownerAlreadyReplied =
+      message.role === 'member' && this.deps.db.hasOwnerRepliedSince(message.groupJid, message.timestampMs);
+    const reasons = [
+      ...(opts.ownerPreview ? [OWNER_PREVIEW_REASON] : []),
+      ...(opts.forceApproval && !opts.ownerPreview ? ['Scheduled to ask you first'] : []),
+      ...(output.requires_approval ? [output.approval_reason || 'The agent wants you to check this first'] : []),
+      ...(ownerAlreadyReplied ? ['You already replied in the group'] : []),
+    ];
+    const needsOk = !opts.sendDirect && reasons.length > 0;
+
+    if (!needsOk) {
+      ack.cancel();
+      if (this.runtimeState.isMasterPaused()) {
+        this.finishTask(taskId, 'ignored', { internalNotes: 'Paused before the reply went out.' });
+        return;
+      }
+      await this.responder.sendGroupReply({
+        groupJid: message.groupJid,
+        text: reply,
+        quotedWaMessageId: message.role === 'member' ? message.waMessageId : undefined,
+        sendTypingIndicator: this.deps.config.sendTypingIndicator,
+      });
+      if (doc) this.deps.db.updateDocumentStatus(doc.id, 'auto_approved');
+      this.finishTask(taskId, 'completed', { groupReply: reply, finalReplySent: true, internalNotes: output.internal_notes, skillUsed: output.skill_used });
+      await this.deps.onDataChanged?.();
+      this.emit('task_completed', { taskId });
+      return;
+    }
+
+    const approval = this.deps.db.createApproval({
+      taskId,
+      messageId: message.id,
+      documentId: doc?.id ?? null,
+      groupJid: message.groupJid,
+      waMessageId: message.waMessageId,
+      senderName: message.senderName,
+      reasons,
+      draftReply: reply,
+      plannedActions: [],
+      extractedDoc: output.extracted_document,
+    });
+    if (doc) this.deps.db.updateDocumentStatus(doc.id, 'pending_approval');
+    if (ownerAlreadyReplied) this.deps.db.markPendingApprovalsOwnerReplied(message.groupJid);
+    if (!ownerAlreadyReplied && !opts.forceApproval) await ack.triggerNow();
+    else ack.cancel();
+    this.deps.db.updateTask(taskId, { status: 'awaiting_approval', groupReply: reply, skillUsed: output.skill_used, internalNotes: output.internal_notes });
+    await this.deps.onDataChanged?.();
+    this.emit(opts.ownerPreview ? 'preview_created' : 'approval_created', approval);
+  }
+
+  private saveDocument(message: GroupMessageRecord, output: AgentResult): DocumentRecord | null {
+    if (!output.extracted_document?.is_financial_document) return null;
+    return this.deps.db.insertDocument({
+      messageId: message.id,
+      waMessageId: message.waMessageId,
+      groupJid: message.groupJid,
+      senderName: message.senderName,
+      attachmentPath: message.attachmentPath,
+      attachmentHash: message.attachmentHash,
+      status: 'pending_approval',
+      extracted: output.extracted_document,
+      confidence: output.confidence,
+      warnings: output.warnings,
+    });
   }
 
   private formatGroupReply(reply: string | null | undefined, group: SyncedGroupRecord | null): string | null {
     const clean = (reply ?? '').trim();
     if (!clean) return null;
     const sig = group?.replySignature?.trim();
-    if (sig && !clean.endsWith(sig)) {
-      return `${clean}\n${sig}`;
-    }
-    return clean;
+    return sig && !clean.endsWith(sig) ? `${clean}\n${sig}` : clean;
+  }
+
+  // ------------------------------------------------------------------ permission requests (CLI-native)
+
+  private createPermissionRequest(
+    output: AgentResult,
+    origin: 'group' | 'owner_chat',
+    where: { groupJid?: string; taskId?: number; messageId?: number }
+  ): PermissionRequestRecord {
+    const tools = output.meta!.permissionRequests;
+    const req = this.deps.db.createPermissionRequest({
+      provider: output.meta!.provider,
+      sessionId: output.meta!.sessionId!,
+      tools,
+      origin,
+      groupJid: where.groupJid ?? null,
+      taskId: where.taskId ?? null,
+      messageId: where.messageId ?? null,
+      summary: output.internal_notes || '',
+    });
+    this.log('warn', 'permission', `The agent wants to use ${[...new Set(tools.map((t) => describeTool(t.tool)))].join(', ')} — waiting for you.`, {
+      permissionRequestId: req.id,
+    });
+    this.emit('permission_created', req);
+    return req;
   }
 
   /**
-   * Smart Hand-Off Owner notification router:
-   * - Always emits SSE event for the Web App
-   * - Sends WhatsApp Self-Chat message ONLY when Self-Chat is active (Web closed/idle > 45s OR /takeover)
+   * The Owner answered a permission request: resume the same CLI session with the tool allowed
+   * (or explicitly refused) and carry on exactly where the agent stopped.
    */
-  public async notifyOwner(text: string): Promise<boolean> {
-    this.emit('owner_notification', { text, timestamp: new Date().toISOString() });
-    if (!this.deps.config.selfChatApprovalsEnabled) return false;
-    if (!this.runtimeState.isSelfChatNotificationActive()) {
-      return false;
-    }
-    await this.deps.transport.sendSelfChatMessage(text).catch(() => {});
-    return true;
-  }
+  public async resolvePermission(id: number, decision: PermissionDecision): Promise<void> {
+    const req = this.deps.db.getPermissionRequest(id);
+    if (!req) throw new Error(`Permission request #${id} not found.`);
+    if (req.status !== 'pending') throw new Error(`Permission request #${id} was already answered.`);
 
-  /**
-   * Runs a queued "While You Slept" overnight inbox item on Owner's command.
-   */
-  public async runOvernightItem(id: number): Promise<void> {
-    const item = this.deps.db.getOvernightItemById(id);
-    if (!item || item.status !== 'pending') {
-      throw new Error(`Overnight item #${id} not found or already handled.`);
-    }
-    const msg = this.deps.db.getMessageById(item.messageId);
-    if (!msg) {
-      this.deps.db.resolveOvernightItem(id, 'dismissed');
-      throw new Error(`Original message for overnight item #${id} no longer exists.`);
-    }
-    this.deps.db.resolveOvernightItem(id, 'ran');
-    const group = this.deps.db.getSyncedGroup(msg.groupJid);
-    await this.enqueueMemberTask(msg, group);
-    this.emit('overnight_updated');
-  }
+    const toolNames = [...new Set(req.tools.map((t) => t.tool))];
+    const allowed = decision !== 'deny';
+    this.deps.db.resolvePermissionRequest(id, allowed ? 'allowed' : 'denied');
+    if (decision === 'allow_always') allowTools(this.deps.config.agentWorkspaceDir, toolNames);
+    this.log('info', 'permission', `${allowed ? 'Allowed' : 'Declined'} ${toolNames.map(describeTool).join(', ')}${decision === 'allow_always' ? ' (always)' : ''}.`);
+    this.emit('permission_updated', req);
 
-  public async runAllOvernightItems(): Promise<number> {
-    const pending = this.deps.db.listOvernightItems('pending', 50);
-    let ran = 0;
-    for (const item of pending) {
+    const labels = toolNames.map(describeTool).join(', ');
+    const resume: AgentRunContext['resume'] = {
+      provider: req.provider as AgentProvider,
+      sessionId: req.sessionId,
+      allowTools: allowed ? toolNames : [],
+      note: allowed
+        ? `The Owner approved: ${labels}. Use it now to finish the task, then return the final JSON.`
+        : `The Owner declined: ${labels}. Do not use it. Finish as well as you can without it (say the Owner will follow up if needed), then return the final JSON.`,
+    };
+
+    await this.queue.enqueue(`permission-${id}`, async () => {
+      if (req.origin === 'owner_chat') {
+        try {
+          const output = await this.deps.brain.run({ ...this.emptyContext(), resume });
+          this.postOwnerChatAnswer(output);
+        } catch (err) {
+          this.addOwnerChatMessage(`I couldn't finish that: ${err instanceof Error ? err.message : String(err)}`, { ok: false });
+        }
+        return;
+      }
+      const message = req.messageId ? this.deps.db.getMessageById(req.messageId) : null;
+      if (!message || !req.taskId) return;
+      const group = this.deps.db.getSyncedGroup(message.groupJid);
       try {
-        await this.runOvernightItem(item.id);
-        ran++;
-      } catch {
-        // continue with remaining items
+        const output = await this.runWithTyping(message.groupJid, { ...this.buildGroupContext(message, group, {}), resume });
+        await this.handleGroupResult(req.taskId, message, group, output, { group }, NO_ACK);
+      } catch (err) {
+        const errMsg = err instanceof Error ? err.message : String(err);
+        this.finishTask(req.taskId, 'failed', { errorMessage: errMsg });
+        this.log('error', 'agent', `The agent could not finish after your answer: ${errMsg}`);
       }
-    }
-    return ran;
-  }
-
-  public dismissOvernightItem(id: number): void {
-    this.deps.db.resolveOvernightItem(id, 'dismissed');
-    this.emit('overnight_updated');
-  }
-
-  /**
-   * Executes a Scheduled Job (called by BondScheduler).
-   */
-  public async executeScheduledJob(job: ScheduledJobRecord): Promise<string> {
-    if (this.runtimeState.isMasterPaused()) {
-      throw new Error('Blocked by Master Pause');
-    }
-
-    const group = job.groupJid ? this.deps.db.getSyncedGroup(job.groupJid) : null;
-    if (!group) {
-      const summary = `Scheduled job "${job.name}" completed: ${job.prompt}`;
-      await this.notifyOwner(`${SELF_CHAT_BOT_PREFIX} ${summary}`);
-      return summary;
-    }
-
-    const syntheticMsg = this.deps.db.insertMessage({
-      waMessageId: `sched-${job.id}-${Date.now()}`,
-      groupJid: group.jid,
-      senderJid: this.deps.transport.getOwnJid() ?? 'owner@s.whatsapp.net',
-      senderName: 'Owner',
-      role: 'owner',
-      mediaType: 'text',
-      body: `[Scheduled Job: ${job.name}] ${job.prompt}`,
-      timestampMs: Date.now(),
     });
-
-    const task = this.deps.db.createTask({
-      messageId: syntheticMsg.id,
-      waMessageId: syntheticMsg.waMessageId,
-      groupJid: group.jid,
-      status: 'queued',
-    });
-
-    await this.queue.enqueue(`sched-task-${task.id}`, async () => {
-      await this.processTask(task.id, syntheticMsg, {
-        group,
-        ownerInstruction: job.prompt,
-        forceAutoIfNotRestricted: job.deliveryMode === 'direct_send',
-        forceApprovalFirst: job.deliveryMode === 'approval_first',
-      });
-    });
-
-    return `Ran scheduled job "${job.name}" for ${group.subject} (${job.deliveryMode}).`;
   }
 
-  public async resolveApproval(
-    approvalId: number,
-    action: 'approve_send' | 'approve_silent' | 'reject',
-    options?: {
-      editedReply?: string;
-      ownerNote?: string;
-    }
-  ): Promise<ApprovalRecord> {
-    const existing = this.deps.db.getApprovalById(approvalId);
-    if (!existing) {
-      throw new Error(`Approval #${approvalId} not found.`);
-    }
-    if (existing.status !== 'pending') {
-      throw new Error(`Approval #${approvalId} is already ${existing.status}.`);
-    }
-
-    const finalReply = (options?.editedReply ?? existing.draftReply).trim();
-    const wasEdited =
-      options?.editedReply !== undefined &&
-      options.editedReply.trim() !== existing.draftReply.trim();
-
-    if (action === 'reject') {
-      const updated = this.deps.db.resolveApproval(approvalId, 'rejected', null, options?.ownerNote);
-      if (existing.documentId) {
-        this.deps.db.updateDocumentStatus(existing.documentId, 'rejected');
-      }
-      this.deps.db.updateTask(existing.taskId, {
-        status: 'completed',
-        finalReplySent: false,
-        finishedAt: new Date().toISOString(),
-      });
-      this.deps.db.addFeedback({
-        source: 'approval_reject',
-        approvalId,
-        messageId: existing.messageId,
-        beforeText: existing.draftReply,
-        afterText: null,
-        note: options?.ownerNote || 'Owner rejected proposed action/reply.',
-      });
-      this.log('info', 'approval', `Owner rejected approval #${approvalId}.`);
-      await this.deps.onDataChanged?.();
-      this.emit('approval_updated', updated);
-      return updated!;
-    }
-
-    if (existing.documentId) {
-      this.deps.db.updateDocumentStatus(existing.documentId, 'approved');
-    }
-
-    let sent = false;
-    if (action === 'approve_send' && finalReply) {
-      await this.responder.sendGroupReply({
-        groupJid: existing.groupJid,
-        text: finalReply,
-        quotedWaMessageId: existing.waMessageId,
-        sendTypingIndicator: this.deps.config.sendTypingIndicator,
-      });
-      sent = true;
-    }
-
-    const status = action === 'approve_send' ? 'approved_sent' : 'approved_silent';
-    const updated = this.deps.db.resolveApproval(approvalId, status, finalReply, options?.ownerNote);
-    this.deps.db.updateTask(existing.taskId, {
-      status: 'completed',
-      finalReplySent: sent,
-      groupReply: finalReply,
-      finishedAt: new Date().toISOString(),
-    });
-
-    if (wasEdited || options?.ownerNote) {
-      this.deps.db.addFeedback({
-        source: 'approval_edit',
-        approvalId,
-        messageId: existing.messageId,
-        beforeText: existing.draftReply,
-        afterText: finalReply,
-        note: options?.ownerNote || 'Owner edited drafted group reply before approving.',
-      });
-      this.log('info', 'learning', `Captured Owner edit diff on approval #${approvalId}.`);
-    }
-
-    this.log('info', 'approval', `Owner resolved approval #${approvalId} (${status}).`);
-    await this.deps.onDataChanged?.();
-    this.emit('approval_updated', updated);
-    return updated!;
-  }
-
-  /**
-   * Handles incoming Owner messages from WhatsApp Self-Chat, enforcing Smart Hand-Off:
-   * - `/takeover` ALWAYS works from phone even when Web App is open!
-   * - If Web App is active and mode is `auto` (or `web_only`), Self-Chat stays silent for other commands.
-   */
-  private async handleSelfChatIncoming(rawText: string): Promise<void> {
-    const cmd = parseSelfChatCommand(rawText);
-    if (!cmd) return;
-
-    if (cmd.type === 'takeover') {
-      const res = await this.handleOwnerCommand(rawText, 'self_chat');
-      await this.deps.transport.sendSelfChatMessage(res.replyText);
-      return;
-    }
-
-    if (!this.runtimeState.isSelfChatNotificationActive()) {
-      this.log(
-        'debug',
-        'handoff',
-        'Ignored Self-Chat command because Web App is currently active (use /takeover from phone).'
-      );
-      return;
-    }
-
-    const res = await this.handleOwnerCommand(rawText, 'self_chat');
-    if (res.replyText) {
-      await this.deps.transport.sendSelfChatMessage(res.replyText);
-    }
-  }
-
-  /**
-   * Unified Owner Command Engine shared by BOTH the Web App Command Chat and WhatsApp Self-Chat!
-   */
-  public async handleOwnerCommand(
-    rawText: string,
-    source: 'web' | 'self_chat' = 'web'
-  ): Promise<OwnerCommandResult> {
-    const trimmed = rawText.trim();
-    if (!trimmed) {
-      return { ok: false, replyText: `${SELF_CHAT_BOT_PREFIX} Empty command.` };
-    }
-
-    const cmd = parseSelfChatCommand(trimmed);
-
-    if (!cmd) {
-      if (source === 'web') {
-        return this.executeCrossGroupAsk(trimmed);
-      }
-      return { ok: false, replyText: '' };
-    }
-
-    switch (cmd.type) {
-      case 'help':
-        return { ok: true, replyText: formatSelfChatHelp(), action: 'help' };
-
-      case 'status': {
-        const snap = this.runtimeState.getSnapshot();
-        const activeGroups = this.deps.db.listSyncedGroups(true).length;
-        const pending = this.deps.db.listApprovals('pending', 100).length;
-        const overnight = this.deps.db.listOvernightItems('pending', 100).length;
-        return {
-          ok: true,
-          action: 'status',
-          replyText: [
-            `${SELF_CHAT_BOT_PREFIX} Status: ${snap.masterPaused ? 'PAUSED (Live, not working)' : 'ACTIVE'}`,
-            `• Active groups: ${activeGroups}`,
-            `• Pending approvals: ${pending}`,
-            `• While You Slept: ${overnight}`,
-            `• Full Auto Mode: ${snap.fullAutoMode ? 'ON (Restricted still blocked)' : 'OFF'}`,
-            `• Active surface: ${snap.activeControlSurface} (${snap.controlSurfaceMode})`,
-          ].join('\n'),
-        };
-      }
-
-      case 'pause': {
-        this.runtimeState.setMasterPaused(true);
-        this.emit('control_updated', this.runtimeState.getSnapshot());
-        return {
-          ok: true,
-          action: 'pause',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Master Pause ON. Server & WhatsApp stay live, silent-syncing only — 0 replies, 0 jobs.`,
-        };
-      }
-
-      case 'resume': {
-        this.runtimeState.setMasterPaused(false);
-        this.emit('control_updated', this.runtimeState.getSnapshot());
-        return {
-          ok: true,
-          action: 'resume',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Resumed! Agent Bond is Active again.`,
-        };
-      }
-
-      case 'takeover': {
-        this.runtimeState.triggerPhoneTakeover();
-        this.emit('control_updated', this.runtimeState.getSnapshot());
-        return {
-          ok: true,
-          action: 'takeover',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Self-Chat Takeover active. You have full control from WhatsApp now (send /web to return to Auto).`,
-        };
-      }
-
-      case 'web': {
-        this.runtimeState.clearPhoneTakeover();
-        this.runtimeState.setControlSurfaceMode('auto');
-        this.emit('control_updated', this.runtimeState.getSnapshot());
-        return {
-          ok: true,
-          action: 'web',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Hand-Off returned to Auto (Web App takes priority when open).`,
-        };
-      }
-
-      case 'groups':
-        return {
-          ok: true,
-          action: 'groups',
-          replyText: formatGroupsSummary(this.deps.db.listSyncedGroups()),
-        };
-
-      case 'sync': {
-        const res = await this.syncDirectoryFromTransport();
-        return {
-          ok: true,
-          action: 'sync',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Synced ${res.groups.length} group(s) and ${res.contacts.length} contact(s).`,
-        };
-      }
-
-      case 'pending':
-        return {
-          ok: true,
-          action: 'pending',
-          replyText: formatPendingSummary(this.deps.db.listApprovals('pending', 20)),
-        };
-
-      case 'overnight':
-        return {
-          ok: true,
-          action: 'overnight',
-          replyText: formatOvernightSummary(this.deps.db.listOvernightItems('pending', 20)),
-        };
-
-      case 'run_overnight': {
-        try {
-          await this.runOvernightItem(cmd.id);
-          return {
-            ok: true,
-            action: 'run_overnight',
-            replyText: `${SELF_CHAT_BOT_PREFIX} Queued overnight item #${cmd.id}.`,
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            replyText: `${SELF_CHAT_BOT_PREFIX} Error: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      }
-
-      case 'run_all_overnight': {
-        const count = await this.runAllOvernightItems();
-        return {
-          ok: true,
-          action: 'run_all_overnight',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Queued ${count} overnight item(s).`,
-        };
-      }
-
-      case 'skip_overnight': {
-        this.dismissOvernightItem(cmd.id);
-        return {
-          ok: true,
-          action: 'skip_overnight',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Dismissed overnight item #${cmd.id}.`,
-        };
-      }
-
-      case 'jobs':
-        return {
-          ok: true,
-          action: 'jobs',
-          replyText: formatJobsSummary(this.deps.db.listScheduledJobs()),
-        };
-
-      case 'run_job': {
-        if (!this.deps.onRunScheduledJob) {
-          return { ok: false, replyText: `${SELF_CHAT_BOT_PREFIX} Scheduler is not attached.` };
-        }
-        try {
-          const summary = await this.deps.onRunScheduledJob(cmd.id);
-          return { ok: true, action: 'run_job', replyText: `${SELF_CHAT_BOT_PREFIX} ${summary}` };
-        } catch (err) {
-          return {
-            ok: false,
-            replyText: `${SELF_CHAT_BOT_PREFIX} Error: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      }
-
-      case 'teach': {
-        this.deps.db.addFeedback({
-          source: 'manual_teach',
-          afterText: cmd.rule,
-          note: `Owner standing rule taught via ${source}.`,
-        });
-        return {
-          ok: true,
-          action: 'teach',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Recorded your rule for learning reflection: "${cmd.rule}"`,
-        };
-      }
-
-      case 'ask':
-        return this.executeCrossGroupAsk(cmd.question);
-
-      case 'at_command':
-        return this.executeAtCommand(cmd.rawText);
-
-      case 'approve_send': {
-        try {
-          await this.resolveApproval(cmd.approvalId, 'approve_send', {
-            editedReply: cmd.customReply,
-          });
-          return {
-            ok: true,
-            action: 'approve_send',
-            replyText: `${SELF_CHAT_BOT_PREFIX} Approved #${cmd.approvalId} and sent reply to group.`,
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            replyText: `${SELF_CHAT_BOT_PREFIX} Error: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      }
-
-      case 'approve_silent': {
-        try {
-          await this.resolveApproval(cmd.approvalId, 'approve_silent');
-          return {
-            ok: true,
-            action: 'approve_silent',
-            replyText: `${SELF_CHAT_BOT_PREFIX} Approved #${cmd.approvalId} silently (logged, no group reply).`,
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            replyText: `${SELF_CHAT_BOT_PREFIX} Error: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      }
-
-      case 'reject': {
-        try {
-          await this.resolveApproval(cmd.approvalId, 'reject', { ownerNote: cmd.reason });
-          return {
-            ok: true,
-            action: 'reject',
-            replyText: `${SELF_CHAT_BOT_PREFIX} Rejected #${cmd.approvalId}.`,
-          };
-        } catch (err) {
-          return {
-            ok: false,
-            replyText: `${SELF_CHAT_BOT_PREFIX} Error: ${err instanceof Error ? err.message : String(err)}`,
-          };
-        }
-      }
-    }
-  }
-
-  private async executeCrossGroupAsk(question: string): Promise<OwnerCommandResult> {
-    const activeGroups = this.deps.db.listSyncedGroups(true);
-    const hits = searchAllActiveGroupsForOwner(this.deps.db, question, 10);
-
-    if (hits.length === 0) {
-      return {
-        ok: true,
-        action: 'ask',
-        replyText: `${SELF_CHAT_BOT_PREFIX} No matching messages or documents found across ${activeGroups.length} active group(s) for: "${question}"`,
-      };
-    }
-
-    const lines = [`${SELF_CHAT_BOT_PREFIX} Cross-group findings for "${question}":`];
-    for (const h of hits.slice(0, 8)) {
-      const groupName = activeGroups.find((g) => g.jid === h.groupJid)?.subject ?? h.groupJid ?? 'Group';
-      lines.push(`• [${groupName}] ${h.sender} (${h.source} #${h.id}): ${h.snippet}`);
-    }
-    return { ok: true, action: 'ask', replyText: lines.join('\n') };
-  }
-
-  private async executeAtCommand(rawText: string): Promise<OwnerCommandResult> {
-    // Only ACTIVATED groups are eligible targets for `@Group` commands!
-    const activeGroups = this.deps.db.listSyncedGroups(true);
-    const contacts = this.deps.db.listSyncedContacts();
-    const resolved = resolveOwnerAtCommand(rawText, activeGroups, contacts);
-
-    if (!resolved) {
-      return {
-        ok: false,
-        replyText: `${SELF_CHAT_BOT_PREFIX} Couldn't parse that @command. Try "@Finance Ops respond to them" or "@rahul ask for the PDF".`,
-      };
-    }
-
-    if (resolved.kind === 'not_found') {
-      // Check if user targeted an INACTIVE group to give a helpful hint
-      const inactiveMatch = this.deps.db
-        .listSyncedGroups(false)
-        .find(
-          (g) =>
-            !g.isActive &&
-            (g.handle.toLowerCase() === resolved.query.toLowerCase() ||
-              g.subject.toLowerCase().includes(resolved.query.toLowerCase()))
-        );
-      if (inactiveMatch) {
-        return {
-          ok: false,
-          action: 'inactive_group',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Group "${inactiveMatch.subject}" is Inactive. Activate it in Groups & People first.`,
-        };
-      }
-      return {
-        ok: false,
-        action: 'not_found',
-        replyText: `${SELF_CHAT_BOT_PREFIX} No active group or contact matched "@${resolved.query}". Try clicking Sync Groups & Contacts first.`,
-      };
-    }
-
-    if (resolved.kind === 'ambiguous') {
-      const choices = resolved.candidates.map((c, idx) => ({
-        index: idx + 1,
-        kind: c.kind,
-        label: `${c.label} (@${c.handle})`,
-      }));
-      const lines = [
-        `${SELF_CHAT_BOT_PREFIX} Multiple matches for "@${resolved.query}" — I won't guess! Please re-send with the exact @handle:`,
-        ...choices.map((c) => `${c.index}. ${c.label}`),
-      ];
-      return {
-        ok: false,
-        action: 'ambiguous',
-        replyText: lines.join('\n'),
-        ambiguousChoices: choices,
-      };
-    }
-
-    if (this.runtimeState.isMasterPaused()) {
-      return {
-        ok: false,
-        action: 'blocked_paused',
-        replyText: `${SELF_CHAT_BOT_PREFIX} Master Pause is ON — resume Agent Bond before sending messages.`,
-      };
-    }
-
-    // 1. Matched Activated Group: `@Finance Ops respond to them` / `tell them ...` / `exact: ...`
-    if (resolved.kind === 'group') {
-      const { group, instruction, exactText, isRespondToRecent } = resolved;
-
-      const rules = this.deps.db.listPermissionRules(group.jid);
-      const restricted = matchRestrictedTopicPreClaude(instruction, rules);
-      if (restricted) {
-        return {
-          ok: false,
-          action: 'blocked_restricted',
-          replyText: `${SELF_CHAT_BOT_PREFIX} Blocked by RESTRICTED rule (topic:${restricted.pattern}). Nothing was sent to ${group.subject}.`,
-        };
-      }
-
-      if (exactText) {
-        const textToSend = this.formatGroupReply(exactText, group) ?? exactText;
-        await this.responder.sendGroupReply({
-          groupJid: group.jid,
-          text: textToSend,
-          sendTypingIndicator: this.deps.config.sendTypingIndicator,
-        });
-        this.log('info', 'owner_cmd', `Sent exact message to ${group.subject}.`, { groupJid: group.jid });
-        return {
-          ok: true,
-          action: 'group_exact_sent',
-          targetJid: group.jid,
-          replyText: `${SELF_CHAT_BOT_PREFIX} Sent to ${group.subject}: "${textToSend}"`,
-        };
-      }
-
-      const latestMsg = this.deps.db.getRecentMessages(group.jid, 1)[0];
-      const syntheticMsg: GroupMessageRecord =
-        latestMsg ??
-        this.deps.db.insertMessage({
-          waMessageId: `owner-cmd-${Date.now()}`,
-          groupJid: group.jid,
-          senderJid: this.deps.transport.getOwnJid() ?? 'owner@s.whatsapp.net',
-          senderName: 'Owner',
-          role: 'owner',
-          mediaType: 'text',
-          body: instruction,
-          timestampMs: Date.now(),
-        });
-
-      const task = this.deps.db.createTask({
-        messageId: syntheticMsg.id,
-        waMessageId: syntheticMsg.waMessageId,
-        groupJid: group.jid,
-        status: 'queued',
-      });
-
-      const fullInstruction = isRespondToRecent
-        ? `Owner wants you to read the latest conversation in "${group.subject}" and send a clean, helpful human reply directly to the group. Owner note: ${instruction}`
-        : `Owner wants you to tell "${group.subject}" the following in a natural, human tone: ${instruction}`;
-
-      await this.queue.enqueue(`owner-cmd-${task.id}`, async () => {
-        await this.processTask(task.id, syntheticMsg, {
-          group,
-          ownerInstruction: fullInstruction,
-          forceAutoIfNotRestricted: true,
-        });
-      });
-
-      const done = this.deps.db.getTaskById(task.id);
-      return {
-        ok: true,
-        action: isRespondToRecent ? 'group_responded' : 'group_told',
-        targetJid: group.jid,
-        replyText: done?.groupReply
-          ? `${SELF_CHAT_BOT_PREFIX} Replied to ${group.subject}: "${done.groupReply}"`
-          : `${SELF_CHAT_BOT_PREFIX} Processed command for ${group.subject} (status: ${done?.status ?? 'done'}).`,
-      };
-    }
-
-    // 2. Matched Person: `@username <task>` -> One-Time Outbound DM (single-use grant, inbound DMs stay 100% blocked!)
-    const { contact, handleUsed, instruction, exactText } = resolved;
-    const recipientName = contact.displayName || contact.pushName || contact.phone;
-    const globalRules = this.deps.db.listPermissionRules(null);
-    const restricted = matchRestrictedTopicPreClaude(instruction, globalRules);
-    if (restricted) {
-      this.deps.db.addOneTimeDmLog({
-        recipientJid: contact.jid,
-        recipientName,
-        handleUsed,
-        prompt: instruction,
-        messageSent: '',
-        status: 'blocked',
-      });
-      return {
-        ok: false,
-        action: 'dm_blocked_restricted',
-        replyText: `${SELF_CHAT_BOT_PREFIX} Blocked 1-time DM to ${recipientName} by RESTRICTED rule (topic:${restricted.pattern}).`,
-      };
-    }
-
-    let dmText = exactText ?? instruction;
-    if (!exactText) {
-      const tempMsg: GroupMessageRecord = {
+  private emptyContext(): AgentRunContext {
+    return {
+      message: {
         id: 0,
-        waMessageId: `dm-${Date.now()}`,
-        groupJid: contact.jid,
-        senderJid: this.deps.transport.getOwnJid() ?? 'owner@s.whatsapp.net',
+        waMessageId: `owner-${Date.now()}`,
+        groupJid: 'owner-chat',
+        senderJid: 'owner',
         senderName: 'Owner',
         role: 'owner',
         mediaType: 'text',
-        body: instruction,
+        body: '',
         transcript: null,
         attachmentPath: null,
         attachmentMime: null,
@@ -1493,53 +714,209 @@ export class AgentOrchestrator extends EventEmitter {
         quotedWaMessageId: null,
         timestampMs: Date.now(),
         createdAt: new Date().toISOString(),
-      };
-      try {
-        const composed = await this.deps.brain.run({
-          message: tempMsg,
-          recentHistory: [],
-          historySearchHits: [],
-          availableSkills: [],
-          memoryFiles: [],
-          claudeBin: this.deps.getClaudeBin(),
-          groupName: `Direct message to ${recipientName}`,
-          ownerInstruction: `Compose a concise, warm, natural WhatsApp message to ${recipientName} for: ${instruction}. Put the message text in group_reply.`,
-        });
-        if (composed.group_reply?.trim()) {
-          dmText = composed.group_reply.trim();
-        }
-      } catch {
-        dmText = instruction;
-      }
+      },
+      recentHistory: [],
+      historySearchHits: [],
+    };
+  }
+
+  private addOwnerChatMessage(text: string, meta: Record<string, unknown> = {}): void {
+    const entry = this.deps.db.addOwnerChat('agent', text, meta);
+    this.emit('owner_chat', entry);
+  }
+
+  private postOwnerChatAnswer(output: AgentResult): void {
+    if ((output.meta?.permissionRequests.length ?? 0) > 0 && output.meta?.sessionId) {
+      const req = this.createPermissionRequest(output, 'owner_chat', {});
+      this.addOwnerChatMessage(this.permissionAskText(req), { permissionRequestId: req.id });
+      return;
+    }
+    this.addOwnerChatMessage((output.group_reply || output.internal_notes || 'Done.').trim(), { ok: true });
+  }
+
+  private permissionAskText(req: PermissionRequestRecord): string {
+    const labels = [...new Set(req.tools.map((t) => describeTool(t.tool)))].join(', ');
+    return `I need your OK to use ${labels}. Allow it below or in Needs me, and I'll continue.`;
+  }
+
+  // ------------------------------------------------------------------ approvals of drafted replies
+
+  public async resolveApproval(
+    approvalId: number,
+    action: 'approve_send' | 'approve_silent' | 'reject',
+    options?: { editedReply?: string; ownerNote?: string }
+  ): Promise<ApprovalRecord> {
+    const existing = this.deps.db.getApprovalById(approvalId);
+    if (!existing) throw new Error(`Approval #${approvalId} not found.`);
+    if (existing.status !== 'pending') throw new Error(`Approval #${approvalId} is already ${existing.status}.`);
+
+    if (action === 'reject') {
+      const updated = this.deps.db.resolveApproval(approvalId, 'rejected', null, options?.ownerNote);
+      if (existing.documentId) this.deps.db.updateDocumentStatus(existing.documentId, 'rejected');
+      this.finishTask(existing.taskId, 'completed', { finalReplySent: false });
+      this.log('info', 'approval', 'You discarded a draft.');
+      await this.deps.onDataChanged?.();
+      this.emit('approval_updated', updated);
+      return updated!;
     }
 
-    const sendFn = this.deps.transport.sendOneTimeDm
-      ? (jid: string, text: string) => this.deps.transport.sendOneTimeDm!(jid, text)
-      : (jid: string, text: string) => this.deps.transport.sendTextMessage(jid, text);
+    const finalReply = (options?.editedReply ?? existing.draftReply).trim();
+    if (existing.documentId) this.deps.db.updateDocumentStatus(existing.documentId, 'approved');
+    let sent = false;
+    if (action === 'approve_send' && finalReply) {
+      await this.responder.sendGroupReply({
+        groupJid: existing.groupJid,
+        text: finalReply,
+        quotedWaMessageId: existing.waMessageId.startsWith('owner-cmd-') ? undefined : existing.waMessageId,
+        sendTypingIndicator: this.deps.config.sendTypingIndicator,
+      });
+      sent = true;
+    }
+    const status = action === 'approve_send' ? 'approved_sent' : 'approved_silent';
+    const updated = this.deps.db.resolveApproval(approvalId, status, finalReply, options?.ownerNote);
+    this.finishTask(existing.taskId, 'completed', { finalReplySent: sent, groupReply: finalReply });
+    this.log('info', 'approval', sent ? 'You approved a reply — sent to the group.' : 'You approved without sending.');
+    await this.deps.onDataChanged?.();
+    this.emit('approval_updated', updated);
+    return updated!;
+  }
 
-    await sendFn(contact.jid, dmText);
-    const dmLog = this.deps.db.addOneTimeDmLog({
-      recipientJid: contact.jid,
-      recipientName,
-      handleUsed,
-      prompt: instruction,
-      messageSent: dmText,
-      status: 'sent',
+  // ------------------------------------------------------------------ the Owner's web chat
+
+  /**
+   * `@group <instruction>` → the agent drafts a message for that group (you review it);
+   * `@group exact: <text>` → sent as typed; anything else → a private question to the agent.
+   */
+  public async handleOwnerCommand(rawText: string): Promise<OwnerCommandResult> {
+    const text = rawText.trim();
+    if (!text) return { ok: false, replyText: 'Type a message first.' };
+    if (text.startsWith('@')) return this.executeAtCommand(text);
+    return this.askAgent(text);
+  }
+
+  /** A private question from the Owner, answered by the CLI with all its skills and connectors. */
+  public async askAgent(question: string): Promise<OwnerCommandResult> {
+    const activeGroups = this.deps.db.listSyncedGroups(true);
+    const recentChat = this.deps.db
+      .listOwnerChat(12)
+      .filter((c) => c.text !== question)
+      .map((c) => ({ role: c.role, text: c.text }));
+    try {
+      const output = await this.deps.brain.run({
+        ...this.emptyContext(),
+        historySearchHits: searchAllActiveGroupsForOwner(this.deps.db, question, 10),
+        ownerChat: { question, activeGroups: activeGroups.map((g) => `${g.subject} (@${g.handle})`), recentChat },
+      });
+      if ((output.meta?.permissionRequests.length ?? 0) > 0 && output.meta?.sessionId) {
+        const req = this.createPermissionRequest(output, 'owner_chat', {});
+        return { ok: true, action: 'permission_needed', permissionRequestId: req.id, replyText: this.permissionAskText(req) };
+      }
+      return { ok: true, action: 'answer', replyText: (output.group_reply || output.internal_notes || 'Done.').trim() };
+    } catch (err) {
+      return { ok: false, action: 'error', replyText: `I couldn't answer that: ${err instanceof Error ? err.message : String(err)}` };
+    }
+  }
+
+  private async executeAtCommand(rawText: string): Promise<OwnerCommandResult> {
+    const resolved = resolveOwnerAtCommand(rawText, this.deps.db.listSyncedGroups(true));
+    if (!resolved) return { ok: false, replyText: 'Start with @ and a group name, e.g. "@finance remind them about the invoices".' };
+
+    if (resolved.kind === 'not_found') {
+      const q = resolved.query.toLowerCase();
+      const inactive = this.deps.db.listSyncedGroups(false).find((g) => !g.isActive && (g.handle.toLowerCase() === q || g.subject.toLowerCase().includes(q)));
+      return inactive
+        ? { ok: false, action: 'inactive_group', replyText: `"${inactive.subject}" is switched off. Turn it on in Groups first.` }
+        : { ok: false, action: 'not_found', replyText: `I couldn't find an active group called "@${resolved.query}".` };
+    }
+    if (resolved.kind === 'ambiguous') {
+      const choices = resolved.candidates.map((c, i) => ({ index: i + 1, label: `${c.label} (@${c.handle})` }));
+      return {
+        ok: false,
+        action: 'ambiguous',
+        ambiguousChoices: choices,
+        replyText: [`More than one group matches "@${resolved.query}". Use the exact name:`, ...choices.map((c) => `${c.index}. ${c.label}`)].join('\n'),
+      };
+    }
+
+    const { group, instruction, exactText, isRespondToRecent } = resolved;
+    if (exactText) {
+      const textToSend = this.formatGroupReply(exactText, group) ?? exactText;
+      await this.responder.sendGroupReply({ groupJid: group.jid, text: textToSend, sendTypingIndicator: this.deps.config.sendTypingIndicator });
+      this.log('info', 'owner_cmd', `You sent a message to ${group.subject}.`, { groupJid: group.jid });
+      return { ok: true, action: 'group_exact_sent', targetJid: group.jid, replyText: `Sent to ${group.subject}.` };
+    }
+
+    const message = this.deps.db.insertMessage({
+      waMessageId: `owner-cmd-${Date.now()}`,
+      groupJid: group.jid,
+      senderJid: this.deps.transport.getOwnJid() ?? 'owner@s.whatsapp.net',
+      senderName: 'Owner',
+      role: 'owner',
+      mediaType: 'text',
+      body: instruction,
+      timestampMs: Date.now(),
     });
+    const task = this.deps.db.createTask({ messageId: message.id, waMessageId: message.waMessageId, groupJid: group.jid, status: 'queued' });
+    const ownerInstruction = isRespondToRecent
+      ? `Read the latest conversation in "${group.subject}" and write the reply the group needs. Owner note: ${instruction}`
+      : `Write a message for "${group.subject}" in a natural, human tone that says: ${instruction}`;
 
-    this.log(
-      'info',
-      'one_time_dm',
-      `Sent 1-time outbound DM #${dmLog.id} to ${recipientName} (grant immediately revoked; inbound DMs remain blocked).`,
-      { contactJid: contact.jid, dmLogId: dmLog.id }
+    await this.queue.enqueue(`owner-cmd-${task.id}`, () =>
+      this.processTask(task.id, message, { group, ownerInstruction, forceApproval: true, ownerPreview: true })
     );
-    this.emit('one_time_dm_sent', dmLog);
 
+    const draft = this.deps.db.listApprovals('pending', 200).find((a) => a.taskId === task.id);
+    if (draft) return { ok: true, action: 'group_preview', targetJid: group.jid, approvalId: draft.id, replyText: `Here's what I'll post in ${group.subject}:` };
+    const permission = this.deps.db.listPermissionRequests('pending', 20).find((p) => p.taskId === task.id);
+    if (permission) {
+      return { ok: true, action: 'permission_needed', targetJid: group.jid, permissionRequestId: permission.id, replyText: this.permissionAskText(permission) };
+    }
+    const done = this.deps.db.getTaskById(task.id);
     return {
-      ok: true,
-      action: 'one_time_dm_sent',
-      targetJid: contact.jid,
-      replyText: `${SELF_CHAT_BOT_PREFIX} Sent 1-time DM to ${recipientName}: "${dmText}"\n(Grant revoked — any reply stays privately on your phone.)`,
+      ok: false,
+      action: 'group_preview_failed',
+      targetJid: group.jid,
+      replyText:
+        done?.status === 'failed'
+          ? `I couldn't draft that for ${group.subject}: ${done.errorMessage ?? 'unknown error'}`
+          : `Nothing to post in ${group.subject}. ${done?.internalNotes ?? ''}`.trim(),
     };
+  }
+
+  // ------------------------------------------------------------------ schedules
+
+  public async executeScheduledJob(job: ScheduledJobRecord): Promise<string> {
+    if (this.runtimeState.isMasterPaused()) throw new Error('The agent is paused');
+
+    const group = job.groupJid ? this.deps.db.getSyncedGroup(job.groupJid) : null;
+    if (!group) {
+      // No group: the answer comes to the Owner's private chat (e.g. "every morning, summarise my groups").
+      this.deps.db.addOwnerChat('owner', `⏰ ${job.name}: ${job.prompt}`, { scheduledJobId: job.id });
+      const res = await this.askAgent(job.prompt);
+      if (res.action !== 'permission_needed') this.addOwnerChatMessage(res.replyText, { ok: res.ok, scheduledJobId: job.id });
+      else this.addOwnerChatMessage(res.replyText, { permissionRequestId: res.permissionRequestId });
+      return `Ran "${job.name}" — answer is in your chat.`;
+    }
+
+    const message = this.deps.db.insertMessage({
+      waMessageId: `sched-${job.id}-${Date.now()}`,
+      groupJid: group.jid,
+      senderJid: this.deps.transport.getOwnJid() ?? 'owner@s.whatsapp.net',
+      senderName: 'Owner',
+      role: 'owner',
+      mediaType: 'text',
+      body: `[Scheduled: ${job.name}] ${job.prompt}`,
+      timestampMs: Date.now(),
+    });
+    const task = this.deps.db.createTask({ messageId: message.id, waMessageId: message.waMessageId, groupJid: group.jid, status: 'queued' });
+    await this.queue.enqueue(`sched-task-${task.id}`, () =>
+      this.processTask(task.id, message, {
+        group,
+        ownerInstruction: job.prompt,
+        sendDirect: job.deliveryMode === 'direct_send',
+        forceApproval: job.deliveryMode === 'approval_first',
+      })
+    );
+    return `Ran "${job.name}" for ${group.subject}.`;
   }
 }

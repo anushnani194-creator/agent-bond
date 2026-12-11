@@ -2,7 +2,7 @@ import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { BondDatabase } from '../src/storage/db.js';
 import { searchAllActiveGroupsForOwner, searchGroupHistory } from '../src/storage/historySearch.js';
 
-describe('v2 Phase 1: Multi-Group Synced Directory, 3-Tier Rules, Scheduler & Isolation', () => {
+describe('v2 Phase 1: Multi-Group Synced Directory, Scheduler, Permissions & Isolation', () => {
   let db: BondDatabase;
 
   beforeEach(() => {
@@ -68,11 +68,7 @@ describe('v2 Phase 1: Multi-Group Synced Directory, 3-Tier Rules, Scheduler & Is
     expect(ownerHits.some((h) => h.snippet.includes('BETA-42'))).toBe(true);
   });
 
-  it('seeds default 3-tier rules and manages contacts, scheduled jobs, overnight inbox, restricted alerts, and 1-time DM audit', () => {
-    const defaultRules = db.listPermissionRules();
-    expect(defaultRules.some((r) => r.tier === 'restricted' && r.pattern === 'stripe.refund')).toBe(true);
-    expect(defaultRules.some((r) => r.tier === 'ask_me' && r.pattern === 'stripe.payment')).toBe(true);
-
+  it('manages contacts, scheduled jobs and permission requests', () => {
     const contact = db.upsertSyncedContact({
       jid: '919111111111@s.whatsapp.net',
       displayName: 'Rahul Sharma',
@@ -90,46 +86,17 @@ describe('v2 Phase 1: Multi-Group Synced Directory, 3-Tier Rules, Scheduler & Is
     });
     expect(job.enabled).toBe(true);
 
-    const msg = db.insertMessage({
-      waMessageId: 'ov-1',
+    const req = db.createPermissionRequest({
+      provider: 'claude',
+      sessionId: 'sess-1',
+      tools: [{ tool: 'mcp__claude_ai_Gmail__send_message', input: { to: 'x@y.z' } }],
+      origin: 'group',
       groupJid: 'g-a@g.us',
-      senderJid: '919111111111@s.whatsapp.net',
-      senderName: 'Rahul',
-      role: 'member',
-      mediaType: 'audio',
-      body: '',
-      transcript: 'Check invoice tomorrow',
-      timestampMs: Date.now(),
+      summary: 'Send an email',
     });
-    const ov = db.addOvernightItem({
-      messageId: msg.id,
-      groupJid: 'g-a@g.us',
-      waMessageId: 'ov-1',
-      senderName: 'Rahul',
-      preview: 'Check invoice tomorrow',
-    });
-    expect(db.listOvernightItems('pending')).toHaveLength(1);
-    db.resolveOvernightItem(ov.id, 'ran');
-    expect(db.listOvernightItems('pending')).toHaveLength(0);
-
-    db.addRestrictedAlert({
-      messageId: msg.id,
-      groupJid: 'g-a@g.us',
-      senderName: 'Rahul',
-      matchedRule: 'topic:salary',
-      excerpt: 'What is Priya salary?',
-    });
-    db.addOneTimeDmLog({
-      recipientJid: contact.jid,
-      recipientName: 'Rahul Sharma',
-      handleUsed: '@rahul-sharma',
-      prompt: 'Send unpaid list',
-      messageSent: 'Hi Rahul, here is the unpaid list...',
-      status: 'sent',
-    });
-
-    const digest = db.getDailyDigestStats('2000-01-01 00:00:00');
-    expect(digest.restrictedBlocked).toBe(1);
-    expect(digest.oneTimeDmsSent).toBe(1);
+    expect(db.listPermissionRequests('pending').map((r) => r.id)).toEqual([req.id]);
+    db.resolvePermissionRequest(req.id, 'allowed');
+    expect(db.listPermissionRequests('pending')).toHaveLength(0);
+    expect(db.getPermissionRequest(req.id)).toMatchObject({ status: 'allowed', tools: [{ tool: 'mcp__claude_ai_Gmail__send_message' }] });
   });
 });

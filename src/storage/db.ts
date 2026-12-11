@@ -1,6 +1,6 @@
 import fs from 'node:fs';
 import path from 'node:path';
-import { DatabaseSync } from 'node:sqlite';
+import { DatabaseSync, type StatementSync } from 'node:sqlite';
 import type {
   ActivityLogRecord,
   ApprovalRecord,
@@ -8,22 +8,11 @@ import type {
   DocumentRecord,
   DocumentStatus,
   ExtractedDocument,
-  FeedbackRecord,
   GroupMessageRecord,
   GroupTriggerMode,
-  LearningProposalRecord,
   LogLevel,
   MediaType,
   MessageRole,
-  OneTimeDmRecord,
-  OvernightItemRecord,
-  OvernightStatus,
-  PermissionRuleRecord,
-  PermissionRuleType,
-  PermissionTier,
-  ProposalStatus,
-  ProposalTargetType,
-  RestrictedAlertRecord,
   ScheduleCadence,
   ScheduleDeliveryMode,
   ScheduledJobRecord,
@@ -51,8 +40,57 @@ export class BondDatabase {
     }
     this.raw = new DatabaseSync(dbPath);
     this.raw.exec('PRAGMA journal_mode = WAL;');
+    // WAL + NORMAL is crash-safe (only the last few commits can roll back on power loss)
+    // and avoids an fsync on every single commit, which used to freeze the event loop
+    // for minutes during big directory syncs.
+    this.raw.exec('PRAGMA synchronous = NORMAL;');
+    this.raw.exec('PRAGMA busy_timeout = 5000;');
     this.raw.exec('PRAGMA foreign_keys = ON;');
     this.migrate();
+  }
+
+  private readonly stmtCache = new Map<string, StatementSync>();
+  private txDepth = 0;
+
+  /** Prepared-statement cache: re-preparing SQL on every call is wasteful in hot loops. */
+  private stmt(sql: string): StatementSync {
+    let s = this.stmtCache.get(sql);
+    if (!s) {
+      s = this.raw.prepare(sql);
+      this.stmtCache.set(sql, s);
+    }
+    return s;
+  }
+
+  /**
+   * Runs `fn` inside a single transaction (one commit instead of one per row).
+   * Nested calls join the outer transaction.
+   */
+  public transaction<T>(fn: () => T): T {
+    if (this.txDepth > 0) {
+      this.txDepth++;
+      try {
+        return fn();
+      } finally {
+        this.txDepth--;
+      }
+    }
+    this.raw.exec('BEGIN IMMEDIATE');
+    this.txDepth = 1;
+    try {
+      const result = fn();
+      this.raw.exec('COMMIT');
+      return result;
+    } catch (err) {
+      try {
+        this.raw.exec('ROLLBACK');
+      } catch {
+        // already rolled back
+      }
+      throw err;
+    } finally {
+      this.txDepth = 0;
+    }
   }
 
   public close(): void {
@@ -182,32 +220,6 @@ export class BondDatabase {
         resolved_at TEXT
       );
 
-      CREATE TABLE IF NOT EXISTS feedback_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        source TEXT NOT NULL CHECK(source IN ('approval_edit','approval_reject','owner_group_message','manual_teach')),
-        approval_id INTEGER REFERENCES approvals(id) ON DELETE SET NULL,
-        message_id INTEGER REFERENCES group_messages(id) ON DELETE SET NULL,
-        before_text TEXT,
-        after_text TEXT,
-        note TEXT NOT NULL DEFAULT '',
-        processed INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-
-      CREATE TABLE IF NOT EXISTS learning_proposals (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        target_type TEXT NOT NULL CHECK(target_type IN ('memory','skill')),
-        target_path TEXT NOT NULL,
-        title TEXT NOT NULL,
-        rationale TEXT NOT NULL,
-        before_content TEXT NOT NULL,
-        proposed_content TEXT NOT NULL,
-        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','accepted','dismissed','rolled_back')),
-        backup_path TEXT,
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        resolved_at TEXT
-      );
-
       CREATE TABLE IF NOT EXISTS activity_logs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         level TEXT NOT NULL CHECK(level IN ('info','warn','error','debug')),
@@ -250,16 +262,34 @@ export class BondDatabase {
         updated_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
-      CREATE TABLE IF NOT EXISTS permission_rules (
+      CREATE INDEX IF NOT EXISTS idx_synced_contacts_handle_lower ON synced_contacts(LOWER(handle));
+
+      -- Owner <-> agent conversation in the web Chat page (single persistent thread)
+      -- A tool call the agent's CLI refused (not in its allow list), waiting for the Owner.
+      CREATE TABLE IF NOT EXISTS permission_requests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
-        tier TEXT NOT NULL CHECK(tier IN ('auto','ask_me','restricted')),
-        scope_group_jid TEXT,
-        rule_type TEXT NOT NULL CHECK(rule_type IN ('tool','skill','topic')),
-        pattern TEXT NOT NULL,
-        description TEXT NOT NULL DEFAULT '',
-        enabled INTEGER NOT NULL DEFAULT 1,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
+        provider TEXT NOT NULL,
+        session_id TEXT NOT NULL,
+        tools_json TEXT NOT NULL,
+        origin TEXT NOT NULL CHECK(origin IN ('group','owner_chat')),
+        group_jid TEXT,
+        task_id INTEGER,
+        message_id INTEGER,
+        summary TEXT NOT NULL DEFAULT '',
+        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','allowed','denied')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        resolved_at TEXT
       );
+
+      CREATE TABLE IF NOT EXISTS owner_chat (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        role TEXT NOT NULL CHECK(role IN ('owner','agent')),
+        text TEXT NOT NULL,
+        meta_json TEXT,
+        created_ms INTEGER NOT NULL
+      );
+      CREATE INDEX IF NOT EXISTS idx_owner_chat_created ON owner_chat(created_ms);
+      CREATE INDEX IF NOT EXISTS idx_synced_groups_handle_lower ON synced_groups(LOWER(handle));
 
       CREATE TABLE IF NOT EXISTS scheduled_jobs (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -280,73 +310,8 @@ export class BondDatabase {
         created_at TEXT NOT NULL DEFAULT (datetime('now'))
       );
 
-      CREATE TABLE IF NOT EXISTS overnight_inbox (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        message_id INTEGER NOT NULL REFERENCES group_messages(id) ON DELETE CASCADE,
-        group_jid TEXT NOT NULL,
-        wa_message_id TEXT NOT NULL,
-        sender_name TEXT NOT NULL,
-        preview TEXT NOT NULL DEFAULT '',
-        status TEXT NOT NULL DEFAULT 'pending' CHECK(status IN ('pending','ran','dismissed')),
-        created_at TEXT NOT NULL DEFAULT (datetime('now')),
-        resolved_at TEXT
-      );
-
-      CREATE TABLE IF NOT EXISTS restricted_alerts (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        message_id INTEGER REFERENCES group_messages(id) ON DELETE SET NULL,
-        group_jid TEXT NOT NULL,
-        sender_name TEXT NOT NULL,
-        matched_rule TEXT NOT NULL,
-        excerpt TEXT NOT NULL DEFAULT '',
-        acknowledged INTEGER NOT NULL DEFAULT 0,
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
-
-      CREATE TABLE IF NOT EXISTS one_time_dm_log (
-        id INTEGER PRIMARY KEY AUTOINCREMENT,
-        recipient_jid TEXT NOT NULL,
-        recipient_name TEXT NOT NULL,
-        handle_used TEXT NOT NULL,
-        prompt TEXT NOT NULL,
-        message_sent TEXT NOT NULL,
-        status TEXT NOT NULL CHECK(status IN ('sent','failed','blocked')),
-        created_at TEXT NOT NULL DEFAULT (datetime('now'))
-      );
     `);
 
-    this.seedDefaultPermissionRules();
-  }
-
-  private seedDefaultPermissionRules(): void {
-    const countRow = this.raw
-      .prepare('SELECT COUNT(*) AS c FROM permission_rules')
-      .get() as { c: number };
-    if (countRow.c > 0) return;
-
-    const defaults: Array<{
-      tier: PermissionTier;
-      ruleType: PermissionRuleType;
-      pattern: string;
-      description: string;
-    }> = [
-      { tier: 'auto', ruleType: 'skill', pattern: 'group-qa', description: 'Routine Q&A from isolated group memory' },
-      { tier: 'auto', ruleType: 'skill', pattern: 'invoice-processing', description: 'Routine invoices within auto-approve limit' },
-      { tier: 'ask_me', ruleType: 'tool', pattern: 'stripe.payment', description: 'Stripe payment links & payment actions' },
-      { tier: 'ask_me', ruleType: 'tool', pattern: 'email.send', description: 'Sending external emails' },
-      { tier: 'restricted', ruleType: 'tool', pattern: 'stripe.refund', description: 'Issuing refunds is hard-blocked' },
-      { tier: 'restricted', ruleType: 'tool', pattern: 'delete.', description: 'Deleting records is hard-blocked' },
-      { tier: 'restricted', ruleType: 'topic', pattern: 'salary', description: 'Never discuss personal/staff salaries in groups' },
-      { tier: 'restricted', ruleType: 'topic', pattern: 'bank password', description: 'Never share banking credentials or OTPs' },
-    ];
-
-    const stmt = this.raw.prepare(
-      `INSERT INTO permission_rules (tier, scope_group_jid, rule_type, pattern, description, enabled)
-       VALUES (?, NULL, ?, ?, ?, 1)`
-    );
-    for (const d of defaults) {
-      stmt.run(d.tier, d.ruleType, d.pattern, d.description);
-    }
   }
 
   // -------------------- Settings --------------------
@@ -825,136 +790,6 @@ export class BondDatabase {
     };
   }
 
-  // -------------------- Feedback & Learning --------------------
-
-  public addFeedback(input: {
-    source: FeedbackRecord['source'];
-    approvalId?: number | null;
-    messageId?: number | null;
-    beforeText?: string | null;
-    afterText?: string | null;
-    note: string;
-  }): FeedbackRecord {
-    const res = this.raw
-      .prepare(
-        `INSERT INTO feedback_log (source, approval_id, message_id, before_text, after_text, note)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.source,
-        input.approvalId ?? null,
-        input.messageId ?? null,
-        input.beforeText ?? null,
-        input.afterText ?? null,
-        input.note
-      );
-    const row = this.raw
-      .prepare('SELECT * FROM feedback_log WHERE id = ?')
-      .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
-    return this.mapFeedback(row);
-  }
-
-  public listFeedback(onlyUnprocessed = false, limit = 100): FeedbackRecord[] {
-    const sql = onlyUnprocessed
-      ? 'SELECT * FROM feedback_log WHERE processed = 0 ORDER BY id ASC LIMIT ?'
-      : 'SELECT * FROM feedback_log ORDER BY id DESC LIMIT ?';
-    const rows = this.raw.prepare(sql).all(limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapFeedback(r));
-  }
-
-  public markFeedbackProcessed(ids: number[]): void {
-    const stmt = this.raw.prepare('UPDATE feedback_log SET processed = 1 WHERE id = ?');
-    for (const id of ids) stmt.run(id);
-  }
-
-  private mapFeedback(row: Record<string, unknown>): FeedbackRecord {
-    return {
-      id: Number(row['id']),
-      source: row['source'] as FeedbackRecord['source'],
-      approvalId: row['approval_id'] != null ? Number(row['approval_id']) : null,
-      messageId: row['message_id'] != null ? Number(row['message_id']) : null,
-      beforeText: row['before_text'] != null ? String(row['before_text']) : null,
-      afterText: row['after_text'] != null ? String(row['after_text']) : null,
-      note: String(row['note'] ?? ''),
-      processed: Number(row['processed']) === 1,
-      createdAt: String(row['created_at']),
-    };
-  }
-
-  public createLearningProposal(input: {
-    targetType: ProposalTargetType;
-    targetPath: string;
-    title: string;
-    rationale: string;
-    beforeContent: string;
-    proposedContent: string;
-  }): LearningProposalRecord {
-    const res = this.raw
-      .prepare(
-        `INSERT INTO learning_proposals (
-          target_type, target_path, title, rationale, before_content, proposed_content
-        ) VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.targetType,
-        input.targetPath,
-        input.title,
-        input.rationale,
-        input.beforeContent,
-        input.proposedContent
-      );
-    return this.getLearningProposalById(Number(res.lastInsertRowid))!;
-  }
-
-  public getLearningProposalById(id: number): LearningProposalRecord | null {
-    const row = this.raw
-      .prepare('SELECT * FROM learning_proposals WHERE id = ?')
-      .get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapProposal(row) : null;
-  }
-
-  public listLearningProposals(status?: ProposalStatus, limit = 100): LearningProposalRecord[] {
-    const rows = status
-      ? (this.raw
-          .prepare('SELECT * FROM learning_proposals WHERE status = ? ORDER BY id DESC LIMIT ?')
-          .all(status, limit) as Array<Record<string, unknown>>)
-      : (this.raw
-          .prepare('SELECT * FROM learning_proposals ORDER BY id DESC LIMIT ?')
-          .all(limit) as Array<Record<string, unknown>>);
-    return rows.map((r) => this.mapProposal(r));
-  }
-
-  public updateLearningProposalStatus(
-    id: number,
-    status: ProposalStatus,
-    backupPath?: string | null
-  ): LearningProposalRecord | null {
-    this.raw
-      .prepare(
-        `UPDATE learning_proposals
-         SET status = ?, backup_path = COALESCE(?, backup_path), resolved_at = datetime('now')
-         WHERE id = ?`
-      )
-      .run(status, backupPath ?? null, id);
-    return this.getLearningProposalById(id);
-  }
-
-  private mapProposal(row: Record<string, unknown>): LearningProposalRecord {
-    return {
-      id: Number(row['id']),
-      targetType: row['target_type'] as ProposalTargetType,
-      targetPath: String(row['target_path']),
-      title: String(row['title']),
-      rationale: String(row['rationale']),
-      beforeContent: String(row['before_content']),
-      proposedContent: String(row['proposed_content']),
-      status: row['status'] as ProposalStatus,
-      backupPath: row['backup_path'] != null ? String(row['backup_path']) : null,
-      createdAt: String(row['created_at']),
-      resolvedAt: row['resolved_at'] != null ? String(row['resolved_at']) : null,
-    };
-  }
-
   // -------------------- Activity Logs --------------------
 
   public addLog(level: LogLevel, category: string, message: string, meta?: unknown): ActivityLogRecord {
@@ -1001,8 +836,7 @@ export class BondDatabase {
   }): SyncedGroupRecord {
     const existing = this.getSyncedGroup(input.jid);
     if (existing) {
-      this.raw
-        .prepare(
+      this.stmt(
           `UPDATE synced_groups
            SET subject = ?, participant_count = ?, synced_at = datetime('now'), updated_at = datetime('now')
            WHERE jid = ?`
@@ -1012,8 +846,7 @@ export class BondDatabase {
     }
 
     const handle = this.allocateUniqueGroupHandle(input.subject || input.jid);
-    this.raw
-      .prepare(
+    this.stmt(
         `INSERT INTO synced_groups (jid, subject, handle, is_active, participant_count)
          VALUES (?, ?, ?, ?, ?)`
       )
@@ -1032,7 +865,7 @@ export class BondDatabase {
     let candidate = base;
     let i = 2;
     while (
-      this.raw.prepare('SELECT 1 FROM synced_groups WHERE LOWER(handle) = LOWER(?)').get(candidate)
+      this.stmt('SELECT 1 FROM synced_groups WHERE LOWER(handle) = LOWER(?)').get(candidate)
     ) {
       candidate = `${base}-${i++}`;
     }
@@ -1040,8 +873,7 @@ export class BondDatabase {
   }
 
   public getSyncedGroup(jid: string): SyncedGroupRecord | null {
-    const row = this.raw
-      .prepare('SELECT * FROM synced_groups WHERE jid = ?')
+    const row = this.stmt('SELECT * FROM synced_groups WHERE jid = ?')
       .get(jid) as Record<string, unknown> | undefined;
     return row ? this.mapSyncedGroup(row) : null;
   }
@@ -1050,7 +882,7 @@ export class BondDatabase {
     const sql = onlyActive
       ? 'SELECT * FROM synced_groups WHERE is_active = 1 ORDER BY LOWER(subject) ASC'
       : 'SELECT * FROM synced_groups ORDER BY is_active DESC, LOWER(subject) ASC';
-    const rows = this.raw.prepare(sql).all() as Array<Record<string, unknown>>;
+    const rows = this.stmt(sql).all() as Array<Record<string, unknown>>;
     return rows.map((r) => this.mapSyncedGroup(r));
   }
 
@@ -1157,8 +989,7 @@ export class BondDatabase {
       if (input.groupJid) groups.add(input.groupJid);
       const displayName = input.displayName?.trim() || existing.displayName;
       const pushName = input.pushName?.trim() || existing.pushName;
-      this.raw
-        .prepare(
+      this.stmt(
           `UPDATE synced_contacts
            SET phone = ?, display_name = ?, push_name = ?, group_jids_json = ?,
                synced_at = datetime('now'), updated_at = datetime('now')
@@ -1177,8 +1008,7 @@ export class BondDatabase {
     const bestName = input.displayName?.trim() || input.pushName?.trim() || phone || 'contact';
     const handle = this.allocateUniqueContactHandle(bestName);
     const groups = input.groupJid ? [input.groupJid] : [];
-    this.raw
-      .prepare(
+    this.stmt(
         `INSERT INTO synced_contacts (jid, phone, display_name, push_name, handle, group_jids_json)
          VALUES (?, ?, ?, ?, ?, ?)`
       )
@@ -1198,7 +1028,7 @@ export class BondDatabase {
     let candidate = base;
     let i = 2;
     while (
-      this.raw.prepare('SELECT 1 FROM synced_contacts WHERE LOWER(handle) = LOWER(?)').get(candidate)
+      this.stmt('SELECT 1 FROM synced_contacts WHERE LOWER(handle) = LOWER(?)').get(candidate)
     ) {
       candidate = `${base}-${i++}`;
     }
@@ -1206,10 +1036,212 @@ export class BondDatabase {
   }
 
   public getSyncedContact(jid: string): SyncedContactRecord | null {
-    const row = this.raw
-      .prepare('SELECT * FROM synced_contacts WHERE jid = ?')
+    const row = this.stmt('SELECT * FROM synced_contacts WHERE jid = ?')
       .get(jid) as Record<string, unknown> | undefined;
     return row ? this.mapSyncedContact(row) : null;
+  }
+
+  /**
+   * Bulk directory upsert used by WhatsApp syncs. Each contact is written at most once,
+   * unchanged rows are skipped entirely, and a real display name is never overwritten
+   * by a bare phone-number fallback. Call inside `transaction()` for speed.
+   */
+  public bulkUpsertSyncedContacts(
+    items: Array<{ jid: string; phone?: string | null; displayName?: string | null; groupJids?: string[] }>
+  ): { inserted: number; updated: number; unchanged: number } {
+    let inserted = 0;
+    let updated = 0;
+    let unchanged = 0;
+    const select = this.stmt(
+      'SELECT phone, display_name, push_name, group_jids_json FROM synced_contacts WHERE jid = ?'
+    );
+    const update = this.stmt(
+      `UPDATE synced_contacts
+       SET phone = ?, display_name = ?, group_jids_json = ?,
+           synced_at = datetime('now'), updated_at = datetime('now')
+       WHERE jid = ?`
+    );
+    const insert = this.stmt(
+      `INSERT INTO synced_contacts (jid, phone, display_name, push_name, handle, group_jids_json)
+       VALUES (?, ?, ?, '', ?, ?)`
+    );
+
+    for (const item of items) {
+      if (!item.jid) continue;
+      const phone = item.phone || item.jid.split('@')[0]?.split(':')[0] || '';
+      const incomingName = (item.displayName ?? '').trim();
+      const nameIsFallback = !incomingName || incomingName === phone || incomingName === item.jid.split('@')[0];
+      const row = select.get(item.jid) as
+        | { phone: string; display_name: string; push_name: string; group_jids_json: string }
+        | undefined;
+
+      if (!row) {
+        const groups = [...new Set(item.groupJids ?? [])];
+        const handle = this.allocateUniqueContactHandle(incomingName || phone || 'contact');
+        insert.run(item.jid, phone, incomingName, handle, JSON.stringify(groups));
+        inserted++;
+        continue;
+      }
+
+      const existingGroups = JSON.parse(row.group_jids_json || '[]') as string[];
+      const mergedGroups = new Set(existingGroups);
+      for (const g of item.groupJids ?? []) mergedGroups.add(g);
+      const keepExistingName = nameIsFallback && !!row.display_name;
+      const nextName = keepExistingName ? row.display_name : incomingName || row.display_name;
+      const nextPhone = phone || row.phone;
+
+      if (
+        mergedGroups.size === existingGroups.length &&
+        nextName === row.display_name &&
+        nextPhone === row.phone
+      ) {
+        unchanged++;
+        continue;
+      }
+      update.run(nextPhone, nextName, JSON.stringify([...mergedGroups]), item.jid);
+      updated++;
+    }
+    return { inserted, updated, unchanged };
+  }
+
+  // -------------------- Web Chat: owner thread + unified feed --------------------
+
+  public addOwnerChat(role: 'owner' | 'agent', text: string, meta?: unknown): OwnerChatRecord {
+    const createdMs = Date.now();
+    const res = this.stmt(
+      'INSERT INTO owner_chat (role, text, meta_json, created_ms) VALUES (?, ?, ?, ?)'
+    ).run(role, text, meta === undefined ? null : JSON.stringify(meta), createdMs);
+    return { id: Number(res.lastInsertRowid), role, text, meta: meta ?? null, createdMs };
+  }
+
+  public listOwnerChat(limit = 200): OwnerChatRecord[] {
+    const rows = this.stmt(
+      'SELECT * FROM (SELECT * FROM owner_chat ORDER BY created_ms DESC, id DESC LIMIT ?) ORDER BY created_ms ASC, id ASC'
+    ).all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      id: Number(r['id']),
+      role: String(r['role']) as 'owner' | 'agent',
+      text: String(r['text']),
+      meta: r['meta_json'] ? (JSON.parse(String(r['meta_json'])) as unknown) : null,
+      createdMs: Number(r['created_ms']),
+    }));
+  }
+
+  /**
+   * Recent messages across groups (newest `limit`, returned oldest -> newest), each with the
+   * status of the agent task it triggered (null = the agent never looked at it).
+   */
+  public createPermissionRequest(input: {
+    provider: string;
+    sessionId: string;
+    tools: Array<{ tool: string; input: unknown }>;
+    origin: 'group' | 'owner_chat';
+    groupJid?: string | null;
+    taskId?: number | null;
+    messageId?: number | null;
+    summary?: string;
+  }): PermissionRequestRecord {
+    const res = this.stmt(
+      `INSERT INTO permission_requests (provider, session_id, tools_json, origin, group_jid, task_id, message_id, summary)
+       VALUES (?, ?, ?, ?, ?, ?, ?, ?)`
+    ).run(
+      input.provider,
+      input.sessionId,
+      JSON.stringify(input.tools),
+      input.origin,
+      input.groupJid ?? null,
+      input.taskId ?? null,
+      input.messageId ?? null,
+      input.summary ?? ''
+    );
+    return this.getPermissionRequest(Number(res.lastInsertRowid))!;
+  }
+
+  public getPermissionRequest(id: number): PermissionRequestRecord | null {
+    const row = this.stmt('SELECT * FROM permission_requests WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapPermissionRequest(row) : null;
+  }
+
+  public listPermissionRequests(status: 'pending' | 'all' = 'pending', limit = 50): PermissionRequestRecord[] {
+    const rows = (
+      status === 'all'
+        ? this.stmt('SELECT * FROM permission_requests ORDER BY id DESC LIMIT ?').all(limit)
+        : this.stmt("SELECT * FROM permission_requests WHERE status = 'pending' ORDER BY id DESC LIMIT ?").all(limit)
+    ) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapPermissionRequest(r));
+  }
+
+  public resolvePermissionRequest(id: number, status: 'allowed' | 'denied'): void {
+    this.stmt("UPDATE permission_requests SET status = ?, resolved_at = datetime('now') WHERE id = ?").run(status, id);
+  }
+
+  private mapPermissionRequest(row: Record<string, unknown>): PermissionRequestRecord {
+    let tools: Array<{ tool: string; input: unknown }> = [];
+    try {
+      tools = JSON.parse(String(row['tools_json'] ?? '[]'));
+    } catch {
+      tools = [];
+    }
+    return {
+      id: Number(row['id']),
+      provider: String(row['provider']),
+      sessionId: String(row['session_id']),
+      tools,
+      origin: row['origin'] === 'owner_chat' ? 'owner_chat' : 'group',
+      groupJid: (row['group_jid'] as string | null) ?? null,
+      taskId: row['task_id'] == null ? null : Number(row['task_id']),
+      messageId: row['message_id'] == null ? null : Number(row['message_id']),
+      summary: String(row['summary'] ?? ''),
+      status: String(row['status']) as PermissionRequestRecord['status'],
+      createdAt: String(row['created_at']),
+      resolvedAt: (row['resolved_at'] as string | null) ?? null,
+    };
+  }
+
+  public listFeedMessages(opts: { groupJid?: string; limit?: number } = {}): Array<
+    GroupMessageRecord & { taskStatus: string | null; taskId: number | null }
+  > {
+    const limit = opts.limit ?? 200;
+    const where = opts.groupJid ? 'WHERE m.group_jid = ?' : '';
+    const sql = `
+      SELECT * FROM (
+        SELECT m.*,
+          (SELECT t.status FROM tasks t WHERE t.message_id = m.id ORDER BY t.id DESC LIMIT 1) AS task_status,
+          (SELECT t.id FROM tasks t WHERE t.message_id = m.id ORDER BY t.id DESC LIMIT 1) AS task_id
+        FROM group_messages m ${where}
+        ORDER BY m.timestamp_ms DESC, m.id DESC LIMIT ?
+      ) ORDER BY timestamp_ms ASC, id ASC`;
+    const args: Array<string | number> = opts.groupJid ? [opts.groupJid, limit] : [limit];
+    const rows = this.raw.prepare(sql).all(...args) as Array<Record<string, unknown>>;
+    return rows.map((r) => ({
+      ...this.mapMessage(r),
+      taskStatus: r['task_status'] == null ? null : String(r['task_status']),
+      taskId: r['task_id'] == null ? null : Number(r['task_id']),
+    }));
+  }
+
+  /** Statuses of tasks currently running (used for "Agent is replying in …"). */
+  public listProcessingTaskGroups(): string[] {
+    const rows = this.stmt(
+      "SELECT DISTINCT group_jid FROM tasks WHERE status IN ('queued','processing')"
+    ).all() as Array<{ group_jid: string }>;
+    return rows.map((r) => r.group_jid);
+  }
+
+  public searchSyncedContacts(q: string, limit = 20): SyncedContactRecord[] {
+    const like = `%${q.toLowerCase()}%`;
+    const rows = this.stmt(
+      `SELECT * FROM synced_contacts
+       WHERE LOWER(handle) LIKE ? OR LOWER(display_name) LIKE ? OR LOWER(push_name) LIKE ? OR phone LIKE ?
+       ORDER BY (LOWER(handle) LIKE ?) DESC, LENGTH(display_name) ASC
+       LIMIT ?`
+    ).all(like, like, like, like, `${q.toLowerCase()}%`, limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSyncedContact(r));
+  }
+
+  public countSyncedContacts(): number {
+    const row = this.stmt('SELECT COUNT(*) AS n FROM synced_contacts').get() as { n: number };
+    return Number(row.n);
   }
 
   public listSyncedContacts(limit = 500): SyncedContactRecord[] {
@@ -1253,96 +1285,7 @@ export class BondDatabase {
     };
   }
 
-  // -------------------- v2: 3-Tier Permission Rules --------------------
-
-  public addPermissionRule(input: {
-    tier: PermissionTier;
-    scopeGroupJid?: string | null;
-    ruleType: PermissionRuleType;
-    pattern: string;
-    description?: string;
-    enabled?: boolean;
-  }): PermissionRuleRecord {
-    const res = this.raw
-      .prepare(
-        `INSERT INTO permission_rules (tier, scope_group_jid, rule_type, pattern, description, enabled)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.tier,
-        input.scopeGroupJid ?? null,
-        input.ruleType,
-        input.pattern.trim().toLowerCase(),
-        input.description?.trim() ?? '',
-        input.enabled === false ? 0 : 1
-      );
-    const row = this.raw
-      .prepare('SELECT * FROM permission_rules WHERE id = ?')
-      .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
-    return this.mapPermissionRule(row);
-  }
-
-  public listPermissionRules(scopeGroupJid?: string | null): PermissionRuleRecord[] {
-    const rows =
-      scopeGroupJid !== undefined
-        ? (this.raw
-            .prepare(
-              `SELECT * FROM permission_rules
-               WHERE scope_group_jid IS NULL OR scope_group_jid = ?
-               ORDER BY CASE WHEN scope_group_jid IS NULL THEN 1 ELSE 0 END, id ASC`
-            )
-            .all(scopeGroupJid) as Array<Record<string, unknown>>)
-        : (this.raw
-            .prepare('SELECT * FROM permission_rules ORDER BY id DESC')
-            .all() as Array<Record<string, unknown>>);
-    return rows.map((r) => this.mapPermissionRule(r));
-  }
-
-  public updatePermissionRule(
-    id: number,
-    patch: Partial<{ tier: PermissionTier; pattern: string; description: string; enabled: boolean }>
-  ): void {
-    const fields: string[] = [];
-    const vals: Array<string | number> = [];
-    if (patch.tier !== undefined) {
-      fields.push('tier = ?');
-      vals.push(patch.tier);
-    }
-    if (patch.pattern !== undefined) {
-      fields.push('pattern = ?');
-      vals.push(patch.pattern.trim().toLowerCase());
-    }
-    if (patch.description !== undefined) {
-      fields.push('description = ?');
-      vals.push(patch.description.trim());
-    }
-    if (patch.enabled !== undefined) {
-      fields.push('enabled = ?');
-      vals.push(patch.enabled ? 1 : 0);
-    }
-    if (fields.length === 0) return;
-    vals.push(id);
-    this.raw.prepare(`UPDATE permission_rules SET ${fields.join(', ')} WHERE id = ?`).run(...vals);
-  }
-
-  public deletePermissionRule(id: number): void {
-    this.raw.prepare('DELETE FROM permission_rules WHERE id = ?').run(id);
-  }
-
-  private mapPermissionRule(row: Record<string, unknown>): PermissionRuleRecord {
-    return {
-      id: Number(row['id']),
-      tier: row['tier'] as PermissionTier,
-      scopeGroupJid: row['scope_group_jid'] != null ? String(row['scope_group_jid']) : null,
-      ruleType: row['rule_type'] as PermissionRuleType,
-      pattern: String(row['pattern']),
-      description: String(row['description'] ?? ''),
-      enabled: Number(row['enabled']) === 1,
-      createdAt: String(row['created_at']),
-    };
-  }
-
-  // -------------------- v2: Scheduled Jobs --------------------
+  // -------------------- Scheduled jobs --------------------
 
   public createScheduledJob(input: {
     name: string;
@@ -1462,172 +1405,6 @@ export class BondDatabase {
     };
   }
 
-  // -------------------- v2: Overnight ("While You Slept") Inbox --------------------
-
-  public addOvernightItem(input: {
-    messageId: number;
-    groupJid: string;
-    waMessageId: string;
-    senderName: string;
-    preview: string;
-  }): OvernightItemRecord {
-    const res = this.raw
-      .prepare(
-        `INSERT INTO overnight_inbox (message_id, group_jid, wa_message_id, sender_name, preview)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(input.messageId, input.groupJid, input.waMessageId, input.senderName, input.preview);
-    return this.getOvernightItemById(Number(res.lastInsertRowid))!;
-  }
-
-  public getOvernightItemById(id: number): OvernightItemRecord | null {
-    const row = this.raw
-      .prepare('SELECT * FROM overnight_inbox WHERE id = ?')
-      .get(id) as Record<string, unknown> | undefined;
-    return row ? this.mapOvernightItem(row) : null;
-  }
-
-  public listOvernightItems(status?: OvernightStatus, limit = 100): OvernightItemRecord[] {
-    const rows = status
-      ? (this.raw
-          .prepare('SELECT * FROM overnight_inbox WHERE status = ? ORDER BY id DESC LIMIT ?')
-          .all(status, limit) as Array<Record<string, unknown>>)
-      : (this.raw
-          .prepare('SELECT * FROM overnight_inbox ORDER BY id DESC LIMIT ?')
-          .all(limit) as Array<Record<string, unknown>>);
-    return rows.map((r) => this.mapOvernightItem(r));
-  }
-
-  public resolveOvernightItem(id: number, status: Exclude<OvernightStatus, 'pending'>): OvernightItemRecord | null {
-    this.raw
-      .prepare(`UPDATE overnight_inbox SET status = ?, resolved_at = datetime('now') WHERE id = ?`)
-      .run(status, id);
-    return this.getOvernightItemById(id);
-  }
-
-  private mapOvernightItem(row: Record<string, unknown>): OvernightItemRecord {
-    return {
-      id: Number(row['id']),
-      messageId: Number(row['message_id']),
-      groupJid: String(row['group_jid']),
-      waMessageId: String(row['wa_message_id']),
-      senderName: String(row['sender_name']),
-      preview: String(row['preview'] ?? ''),
-      status: row['status'] as OvernightStatus,
-      createdAt: String(row['created_at']),
-      resolvedAt: row['resolved_at'] != null ? String(row['resolved_at']) : null,
-    };
-  }
-
-  // -------------------- v2: Restricted Alerts & One-Time DM Audit --------------------
-
-  public addRestrictedAlert(input: {
-    messageId: number | null;
-    groupJid: string;
-    senderName: string;
-    matchedRule: string;
-    excerpt: string;
-  }): RestrictedAlertRecord {
-    const res = this.raw
-      .prepare(
-        `INSERT INTO restricted_alerts (message_id, group_jid, sender_name, matched_rule, excerpt)
-         VALUES (?, ?, ?, ?, ?)`
-      )
-      .run(input.messageId, input.groupJid, input.senderName, input.matchedRule, input.excerpt.slice(0, 300));
-    const row = this.raw
-      .prepare('SELECT * FROM restricted_alerts WHERE id = ?')
-      .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
-    return this.mapRestrictedAlert(row);
-  }
-
-  public listRestrictedAlerts(onlyUnacked = false, limit = 100): RestrictedAlertRecord[] {
-    const sql = onlyUnacked
-      ? 'SELECT * FROM restricted_alerts WHERE acknowledged = 0 ORDER BY id DESC LIMIT ?'
-      : 'SELECT * FROM restricted_alerts ORDER BY id DESC LIMIT ?';
-    const rows = this.raw.prepare(sql).all(limit) as Array<Record<string, unknown>>;
-    return rows.map((r) => this.mapRestrictedAlert(r));
-  }
-
-  public acknowledgeRestrictedAlert(id: number): void {
-    this.raw.prepare('UPDATE restricted_alerts SET acknowledged = 1 WHERE id = ?').run(id);
-  }
-
-  private mapRestrictedAlert(row: Record<string, unknown>): RestrictedAlertRecord {
-    return {
-      id: Number(row['id']),
-      messageId: row['message_id'] != null ? Number(row['message_id']) : null,
-      groupJid: String(row['group_jid']),
-      senderName: String(row['sender_name']),
-      matchedRule: String(row['matched_rule']),
-      excerpt: String(row['excerpt'] ?? ''),
-      acknowledged: Number(row['acknowledged']) === 1,
-      createdAt: String(row['created_at']),
-    };
-  }
-
-  public addOneTimeDmLog(input: {
-    recipientJid: string;
-    recipientName: string;
-    handleUsed: string;
-    prompt: string;
-    messageSent: string;
-    status: OneTimeDmRecord['status'];
-  }): OneTimeDmRecord {
-    const res = this.raw
-      .prepare(
-        `INSERT INTO one_time_dm_log (recipient_jid, recipient_name, handle_used, prompt, message_sent, status)
-         VALUES (?, ?, ?, ?, ?, ?)`
-      )
-      .run(
-        input.recipientJid,
-        input.recipientName,
-        input.handleUsed,
-        input.prompt,
-        input.messageSent,
-        input.status
-      );
-    const row = this.raw
-      .prepare('SELECT * FROM one_time_dm_log WHERE id = ?')
-      .get(Number(res.lastInsertRowid)) as Record<string, unknown>;
-    return {
-      id: Number(row['id']),
-      recipientJid: String(row['recipient_jid']),
-      recipientName: String(row['recipient_name']),
-      handleUsed: String(row['handle_used']),
-      prompt: String(row['prompt']),
-      messageSent: String(row['message_sent']),
-      status: row['status'] as OneTimeDmRecord['status'],
-      createdAt: String(row['created_at']),
-    };
-  }
-
-  public listOneTimeDmLogs(limit = 100): OneTimeDmRecord[] {
-    const rows = this.raw
-      .prepare('SELECT * FROM one_time_dm_log ORDER BY id DESC LIMIT ?')
-      .all(limit) as Array<Record<string, unknown>>;
-    return rows.map((row) => ({
-      id: Number(row['id']),
-      recipientJid: String(row['recipient_jid']),
-      recipientName: String(row['recipient_name']),
-      handleUsed: String(row['handle_used']),
-      prompt: String(row['prompt']),
-      messageSent: String(row['message_sent']),
-      status: row['status'] as OneTimeDmRecord['status'],
-      createdAt: String(row['created_at']),
-    }));
-  }
-
-  // -------------------- v2: Retention & Daily Digest --------------------
-
-  public pruneOldGroupMessages(groupJid: string, retentionDays: number): number {
-    if (retentionDays <= 0) return 0;
-    const cutoffMs = Date.now() - retentionDays * 24 * 60 * 60 * 1000;
-    const res = this.raw
-      .prepare('DELETE FROM group_messages WHERE group_jid = ? AND timestamp_ms < ?')
-      .run(groupJid, cutoffMs);
-    return Number(res.changes);
-  }
-
   public listDocumentsByGroup(groupJid: string, limit = 200): DocumentRecord[] {
     const rows = this.raw
       .prepare('SELECT * FROM documents WHERE group_jid = ? ORDER BY id DESC LIMIT ?')
@@ -1635,44 +1412,27 @@ export class BondDatabase {
     return rows.map((r) => this.mapDocument(r));
   }
 
-  public getDailyDigestStats(sinceSqliteDateTime?: string): {
-    activeGroups: number;
-    tasksCompleted: number;
-    approvalsPending: number;
-    approvalsResolved: number;
-    overnightPending: number;
-    restrictedBlocked: number;
-    oneTimeDmsSent: number;
-    documentsLogged: number;
-    totalLoggedAmount: number;
-  } {
-    const since = sinceSqliteDateTime ?? new Date(Date.now() - 24 * 60 * 60 * 1000).toISOString().slice(0, 19).replace('T', ' ');
+}
 
-    const activeGroups = Number((this.raw.prepare('SELECT COUNT(*) AS c FROM synced_groups WHERE is_active = 1').get() as { c: number }).c);
-    const tasksCompleted = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM tasks WHERE status = 'completed' AND created_at >= ?`).get(since) as { c: number }).c);
-    const approvalsPending = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM approvals WHERE status = 'pending'`).get() as { c: number }).c);
-    const approvalsResolved = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM approvals WHERE status != 'pending' AND resolved_at >= ?`).get(since) as { c: number }).c);
-    const overnightPending = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM overnight_inbox WHERE status = 'pending'`).get() as { c: number }).c);
-    const restrictedBlocked = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM restricted_alerts WHERE created_at >= ?`).get(since) as { c: number }).c);
-    const oneTimeDmsSent = Number((this.raw.prepare(`SELECT COUNT(*) AS c FROM one_time_dm_log WHERE status = 'sent' AND created_at >= ?`).get(since) as { c: number }).c);
-    const docAgg = this.raw
-      .prepare(
-        `SELECT COUNT(*) AS c, COALESCE(SUM(total_amount), 0) AS sum_amt
-         FROM documents
-         WHERE status IN ('auto_approved','approved') AND created_at >= ?`
-      )
-      .get(since) as { c: number; sum_amt: number };
+export interface PermissionRequestRecord {
+  id: number;
+  provider: string;
+  sessionId: string;
+  tools: Array<{ tool: string; input: unknown }>;
+  origin: 'group' | 'owner_chat';
+  groupJid: string | null;
+  taskId: number | null;
+  messageId: number | null;
+  summary: string;
+  status: 'pending' | 'allowed' | 'denied';
+  createdAt: string;
+  resolvedAt: string | null;
+}
 
-    return {
-      activeGroups,
-      tasksCompleted,
-      approvalsPending,
-      approvalsResolved,
-      overnightPending,
-      restrictedBlocked,
-      oneTimeDmsSent,
-      documentsLogged: Number(docAgg.c),
-      totalLoggedAmount: Number(docAgg.sum_amt ?? 0),
-    };
-  }
+export interface OwnerChatRecord {
+  id: number;
+  role: 'owner' | 'agent';
+  text: string;
+  meta: unknown;
+  createdMs: number;
 }

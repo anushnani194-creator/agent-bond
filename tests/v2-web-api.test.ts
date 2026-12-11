@@ -2,7 +2,7 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
-import type { AgentBrain } from '../src/agent/claudeRunner.js';
+import type { AgentBrain, AgentResult } from '../src/agent/brain.js';
 import { AgentOrchestrator } from '../src/agent/orchestrator.js';
 import { loadConfig } from '../src/config.js';
 import { RuntimeControlPlane } from '../src/control/runtimeState.js';
@@ -33,13 +33,14 @@ afterEach(async () => {
 });
 
 describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
-  it('serves /api/sync, /api/control, /api/heartbeat, /api/groups/config, /api/permissions, /api/schedules, and /api/command', async () => {
+  it('serves sync, control, groups, agent, permission requests, schedules and the owner chat', async () => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'bond-v2-web-'));
     tempDirs.push(dir);
     const dataDir = path.join(dir, 'data');
     const workspaceDir = path.join(dir, 'agent-workspace');
     fs.mkdirSync(path.join(workspaceDir, 'memory'), { recursive: true });
-    fs.mkdirSync(path.join(workspaceDir, '.claude', 'skills'), { recursive: true });
+    fs.mkdirSync(path.join(workspaceDir, '.agents', 'skills', 'quotes'), { recursive: true });
+    fs.writeFileSync(path.join(workspaceDir, '.agents', 'skills', 'quotes', 'SKILL.md'), '---\nname: quotes\ndescription: Make price quotes\n---\n');
 
     const config: AppConfig = {
       ...loadConfig({}),
@@ -68,13 +69,13 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
       syncedAt: new Date().toISOString(),
     };
 
+    const waCalls: string[] = [];
     const transport: WhatsAppTransport = {
       getStatus: () => 'connected',
       getQrDataUrl: () => null,
       getOwnJid: () => '919999@s.whatsapp.net',
       getTargetGroupJid: () => '',
       setTargetGroupJid: () => {},
-      setSelfChatApprovalsEnabled: () => {},
       listGroups: async () => [{ jid: 'g-ops@g.us', subject: 'Finance Ops', participantCount: 3 }],
       syncGroupsAndContacts: async () => syncData,
       sendTyping: async () => {},
@@ -82,15 +83,17 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
         sent.push({ jid, text });
         return `m-${sent.length}`;
       },
-      sendOneTimeDm: async (jid, text) => {
-        sent.push({ jid, text });
-        return `dm-${sent.length}`;
+      start: async () => {
+        waCalls.push('start');
       },
-      sendSelfChatMessage: async () => 'sc-1',
+      stop: async () => {
+        waCalls.push('stop');
+      },
     };
 
+    const scripted: AgentResult[] = [];
     const brain: AgentBrain = {
-      run: async () => ({
+      run: async () => scripted.shift() ?? ({
         should_reply: true,
         group_reply: 'Handled cleanly!',
         internal_notes: 'ok',
@@ -111,7 +114,6 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
       brain,
       runtimeState,
       getTranscriberOptions: () => ({ ffmpegBin: null, whisperBin: null }),
-      getClaudeBin: () => 'claude',
     });
 
     const scheduler = new BondScheduler(db, runtimeState, {
@@ -124,6 +126,7 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
       nodeVersion: process.version,
       nodeSupported: true,
       claude: { name: 'claude', status: 'ready', binaryPath: '/usr/bin/claude', version: '2.0', detail: 'ok', installHint: null, authHint: null },
+      codex: { name: 'codex', status: 'missing', binaryPath: null, version: null, detail: 'not installed', installHint: 'npm i -g @openai/codex', authHint: null },
       ffmpeg: { name: 'ffmpeg', status: 'ready', binaryPath: '/usr/bin/ffmpeg', version: '7.0', detail: 'ok', installHint: null, authHint: null },
       whisper: { name: 'whisper', status: 'ready', binaryPath: '/usr/bin/whisper', version: '1.0', detail: 'ok', installHint: null, authHint: null },
       allCoreReady: true,
@@ -168,15 +171,6 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
     });
     expect(actRes.status).toBe(200);
 
-    // 4. Heartbeat switches Smart Hand-Off surface to `web`
-    const hbRes = await fetch(`${base}/api/heartbeat`, {
-      method: 'POST',
-      headers,
-      body: JSON.stringify({ clientId: 'test-browser', visible: true }),
-    });
-    const hbJson = (await hbRes.json()) as { control: { activeControlSurface: string } };
-    expect(hbJson.control.activeControlSurface).toBe('web');
-
     // 5. Master Pause toggle via `/api/control`
     const pauseRes = await fetch(`${base}/api/control`, {
       method: 'POST',
@@ -204,13 +198,91 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
     expect(cmdJson.action).toBe('group_exact_sent');
     expect(sent[0]).toEqual({ jid: 'g-ops@g.us', text: 'Monthly reconciliation is done!' });
 
-    // 7. 3-Tier Permissions CRUD
-    const permAdd = await fetch(`${base}/api/permissions`, {
+    // 6b. The Chat page is one persistent thread: both sides are stored and returned by /api/feed
+    const feedRes = await fetch(`${base}/api/feed`, { headers });
+    const feed = (await feedRes.json()) as {
+      ownerChat: Array<{ role: string; text: string; meta: { targetJid?: string } | null }>;
+      messages: unknown[];
+      approvals: unknown[];
+      processingGroups: string[];
+    };
+    expect(feed.ownerChat.map((c) => c.role)).toEqual(['owner', 'agent']);
+    expect(feed.ownerChat[0].text).toContain('@finance exact:');
+    expect(feed.ownerChat[1].text.startsWith('[Bond]')).toBe(false);
+    expect(feed.ownerChat[1].meta?.targetJid).toBe('g-ops@g.us');
+    expect(Array.isArray(feed.processingGroups)).toBe(true);
+    const filtered = (await (await fetch(`${base}/api/feed?groupJid=g-other@g.us`, { headers })).json()) as {
+      ownerChat: unknown[];
+    };
+    expect(filtered.ownerChat).toHaveLength(0);
+
+    // 6c. Agent page: Claude/Codex choice, models, allowed tools, skills, WhatsApp on/off
+    const agent = (await (await fetch(`${base}/api/agent`, { headers })).json()) as {
+      provider: string;
+      providers: { claude: { cli: { status: string }; model: string }; codex: { cli: { status: string } } };
+      whatsapp: { enabled: boolean; status: string };
+      allowedTools: Array<{ id: string }>;
+      skills: Array<{ name: string }>;
+    };
+    expect(agent.provider).toBe('claude');
+    expect(agent.providers.claude.cli.status).toBe('ready');
+    expect(agent.providers.codex.cli.status).toBe('missing');
+    expect(agent.whatsapp).toMatchObject({ enabled: true, status: 'connected' });
+    expect(agent.skills.map((x) => x.name)).toEqual(['quotes']);
+    expect(agent.allowedTools.map((t) => t.id)).toContain('Read');
+    const badModel = await fetch(`${base}/api/agent/settings`, { method: 'POST', headers, body: JSON.stringify({ claudeModel: 'gpt-9' }) });
+    expect(badModel.status).toBe(400);
+    await fetch(`${base}/api/agent/settings`, {
       method: 'POST',
       headers,
-      body: JSON.stringify({ tier: 'restricted', ruleType: 'topic', pattern: 'confidential merger' }),
+      body: JSON.stringify({ provider: 'codex', claudeModel: 'opus', fallbackEnabled: true }),
     });
-    expect(permAdd.status).toBe(200);
+    expect([runtimeState.getProvider(), runtimeState.getModel('claude'), runtimeState.isFallbackEnabled()]).toEqual(['codex', 'opus', true]);
+    runtimeState.setProvider('claude');
+    await fetch(`${base}/api/whatsapp/disconnect`, { method: 'POST', headers });
+    expect(db.getSetting('whatsapp_enabled')).toBe('false');
+    await fetch(`${base}/api/whatsapp/connect`, { method: 'POST', headers });
+    expect(db.getSetting('whatsapp_enabled')).toBe('true');
+    expect(waCalls).toEqual(['stop', 'start']);
+    const agentsMd = await fetch(`${base}/api/workspace/file`, { method: 'POST', headers, body: JSON.stringify({ path: 'AGENTS.md', content: '# Rules\n' }) });
+    expect(agentsMd.status).toBe(200);
+    const sneaky = await fetch(`${base}/api/workspace/file?path=../.env`, { headers });
+    expect(sneaky.status).toBe(500);
+
+    // 7. A tool the CLI refused shows up in Needs me; "Always allow" resumes the run and remembers it.
+    scripted.push({
+      should_reply: false, group_reply: null, internal_notes: '', requires_approval: false, approval_reason: null,
+      skill_used: null, confidence: 0.5, warnings: [], extracted_document: null, planned_actions: [],
+      meta: { provider: 'claude', sessionId: 'sess-9', permissionRequests: [{ tool: 'mcp__claude_ai_Gmail__search_threads', input: { query: 'Acme' } }] },
+    });
+    const ask = (await (await fetch(`${base}/api/command`, { method: 'POST', headers, body: JSON.stringify({ text: 'Did Acme email us?' }) })).json()) as {
+      action: string;
+      permissionRequestId: number;
+    };
+    expect(ask.action).toBe('permission_needed');
+    const pending = (await (await fetch(`${base}/api/permission-requests`, { headers })).json()) as {
+      requests: Array<{ id: number; tools: Array<{ label: string }> }>;
+    };
+    expect(pending.requests[0].tools[0].label).toBe('Gmail · search threads');
+    expect(((await (await fetch(`${base}/api/status`, { headers })).json()) as { counts: { pendingPermissions: number } }).counts.pendingPermissions).toBe(1);
+    const resolveRes = await fetch(`${base}/api/permission-requests/${ask.permissionRequestId}/resolve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ decision: 'allow_always' }),
+    });
+    expect(resolveRes.status).toBe(200);
+    await expect.poll(() => orchestrator.queue.isProcessing() || orchestrator.queue.size() > 0).toBe(false);
+    const again = await fetch(`${base}/api/permission-requests/${ask.permissionRequestId}/resolve`, {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ decision: 'deny' }),
+    });
+    expect(again.status).toBe(409);
+    const afterAllow = (await (await fetch(`${base}/api/agent`, { headers })).json()) as { allowedTools: Array<{ id: string }> };
+    expect(afterAllow.allowedTools.map((t) => t.id)).toContain('mcp__claude_ai_Gmail__search_threads');
+    await fetch(`${base}/api/agent/disallow`, { method: 'POST', headers, body: JSON.stringify({ tool: 'mcp__claude_ai_Gmail__search_threads' }) });
+    const afterRemove = (await (await fetch(`${base}/api/agent`, { headers })).json()) as { allowedTools: Array<{ id: string }> };
+    expect(afterRemove.allowedTools.map((t) => t.id)).not.toContain('mcp__claude_ai_Gmail__search_threads');
 
     // 8. Schedules CRUD + Run Now
     const jobAdd = await fetch(`${base}/api/schedules`, {

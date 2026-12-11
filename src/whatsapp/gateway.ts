@@ -6,15 +6,80 @@ import makeWASocket, {
   fetchLatestBaileysVersion,
   useMultiFileAuthState,
   type WAMessage,
+  type WAVersion,
   type WASocket,
 } from '@whiskeysockets/baileys';
 import pino from 'pino';
 import QRCode from 'qrcode';
 import qrcodeTerminal from 'qrcode-terminal';
 import type { AppConfig, MediaType } from '../types.js';
-import { SELF_CHAT_BOT_PREFIX } from './selfChatBridge.js';
 
-export type ConnectionStatus = 'disconnected' | 'connecting' | 'qr_ready' | 'connected' | 'logged_out';
+export type ConnectionStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'qr_ready'
+  | 'connected'
+  | 'logged_out';
+
+export interface DisconnectInfo {
+  code: number | null;
+  reason: string;
+  at: string;
+}
+
+export interface ConnectionInfo {
+  status: ConnectionStatus;
+  connectedSince: string | null;
+  reconnectAttempts: number;
+  nextRetryAt: string | null;
+  lastDisconnect: DisconnectInfo | null;
+}
+
+/** Human-readable meaning of Baileys/WhatsApp disconnect status codes. */
+export function describeDisconnectCode(code: number | null | undefined): string {
+  switch (code) {
+    case DisconnectReason.loggedOut:
+      return 'Logged out from phone (linked device removed)';
+    case DisconnectReason.connectionReplaced:
+      return 'Replaced by another session using the same login (is a second Agent Bond running?)';
+    case DisconnectReason.restartRequired:
+      return 'WhatsApp asked for a restart (normal right after pairing)';
+    case DisconnectReason.connectionLost:
+      return 'Connection lost / keep-alive timed out';
+    case DisconnectReason.connectionClosed:
+      return 'Connection closed by server';
+    case DisconnectReason.badSession:
+      return 'Bad session data';
+    case DisconnectReason.multideviceMismatch:
+      return 'Multi-device mismatch';
+    case DisconnectReason.forbidden:
+      return 'Forbidden (account restricted)';
+    case DisconnectReason.unavailableService:
+      return 'WhatsApp service unavailable';
+    default:
+      return code ? `Disconnected (code ${code})` : 'Disconnected (network error)';
+  }
+}
+
+/**
+ * Reconnect delay policy: exponential backoff with jitter, capped. Exported for tests.
+ * Returns null when we must NOT auto-reconnect.
+ */
+export function computeReconnectDelayMs(
+  code: number | null | undefined,
+  attempt: number,
+  random: () => number = Math.random
+): number | null {
+  if (code === DisconnectReason.loggedOut || code === DisconnectReason.forbidden) return null;
+  if (code === DisconnectReason.restartRequired) return 500;
+  const jitter = Math.floor(random() * 1000);
+  if (code === DisconnectReason.connectionReplaced) {
+    // Another client took over the session: fighting it in a tight loop makes both flap.
+    return Math.min(10 * 60_000, 60_000 * Math.max(1, attempt)) + jitter;
+  }
+  return Math.min(60_000, 2_000 * 2 ** Math.max(0, attempt - 1)) + jitter;
+}
 
 export interface GroupInfo {
   jid: string;
@@ -72,29 +137,30 @@ export interface IncomingNormalizedMessage {
 export type MessageRoute =
   | { kind: 'member_group_message' }
   | { kind: 'owner_group_message' }
-  | { kind: 'self_chat_command' }
   | { kind: 'ignored'; reason: string };
 
 export interface WhatsAppTransport {
   getStatus(): ConnectionStatus;
+  getConnectionInfo?(): ConnectionInfo;
+  start?(options?: { printTerminalQr?: boolean }): Promise<void>;
+  stop?(): Promise<void>;
   getQrDataUrl(): string | null;
   getOwnJid(): string | null;
   getTargetGroupJid(): string;
   setTargetGroupJid(jid: string): void;
-  setSelfChatApprovalsEnabled(enabled: boolean): void;
   listGroups(): Promise<GroupInfo[]>;
   sendTyping(jid: string, durationMs?: number): Promise<void>;
+  /** Set a persistent "typing…" / cleared presence in a chat (best-effort). */
+  setTypingPresence?(jid: string, typing: boolean): Promise<void>;
   sendTextMessage(
     jid: string,
     text: string,
     options?: { quotedWaMessageId?: string }
   ): Promise<string | null>;
-  sendSelfChatMessage(text: string): Promise<string | null>;
-  // v2 multi-group, live sync button, and single-use outbound DM extensions
+  // multi-group allowlist and directory sync
   getActiveGroupJids?(): string[];
   setActiveGroupJids?(jids: string[]): void;
   syncGroupsAndContacts?(): Promise<DirectorySyncResult>;
-  sendOneTimeDm?(targetJid: string, text: string): Promise<string | null>;
 }
 
 export function normalizeJid(jid: string | null | undefined): string {
@@ -157,7 +223,7 @@ export function detectMentionOrReply(input: {
 /**
  * Pure, deterministic routing gate guaranteeing strict multi-group allowlist isolation
  * on a shared Personal + Business WhatsApp number.
- * ALL inbound DMs from anyone other than Owner Self-Chat are hard-dropped forever.
+ * Direct messages are always ignored.
  */
 export function classifyIncomingMessage(input: {
   remoteJid: string;
@@ -166,9 +232,7 @@ export function classifyIncomingMessage(input: {
   body: string;
   targetGroupJid: string;
   activeGroupJids?: string[];
-  selfChatApprovalsEnabled: boolean;
   ownJids: string[];
-  approverJid?: string;
   sentMessageIds: ReadonlySet<string>;
 }): MessageRoute {
   const remote = normalizeJid(input.remoteJid);
@@ -201,20 +265,7 @@ export function classifyIncomingMessage(input: {
     return { kind: 'member_group_message' };
   }
 
-  // 2. Owner Self-Chat Companion (never other DMs!)
-  if (input.selfChatApprovalsEnabled && !isGroupJid(remote)) {
-    const allowedSelf = new Set(
-      [...input.ownJids, input.approverJid ?? ''].map(normalizeJid).filter(Boolean)
-    );
-    if (allowedSelf.has(remote)) {
-      if (input.body.trim().startsWith(SELF_CHAT_BOT_PREFIX)) {
-        return { kind: 'ignored', reason: 'self_chat_bot_echo' };
-      }
-      return { kind: 'self_chat_command' };
-    }
-  }
-
-  // 3. Hard Drop: ALL personal/business inbound DMs (even replies to 1-time DMs!) and ALL inactive groups
+  // 2. Everything else is ignored: direct messages and groups the agent isn't switched on for
   return {
     kind: 'ignored',
     reason: isGroupJid(remote) ? 'unwatched_group' : 'direct_message_blocked',
@@ -228,12 +279,21 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   private ownJids: string[] = [];
   private targetGroupJid: string;
   private activeGroupJids = new Set<string>();
-  private selfChatApprovalsEnabled: boolean;
   private readonly sentMessageIds = new Set<string>();
   private readonly rawMessageCache = new Map<string, WAMessage>();
   private readonly contactCache = new Map<string, SyncedContactDirectoryItem>();
-  private readonly pendingOneTimeDmGrants = new Set<string>();
   private stopped = false;
+  private socketGeneration = 0;
+  private reconnectTimer: NodeJS.Timeout | null = null;
+  private stableTimer: NodeJS.Timeout | null = null;
+  private reconnectAttempts = 0;
+  private nextRetryAt: string | null = null;
+  private connectedSince: string | null = null;
+  private lastDisconnect: DisconnectInfo | null = null;
+  private cachedVersion: WAVersion | null = null;
+  private startOptions: { printTerminalQr?: boolean } | undefined;
+  private readonly pendingGroupRefresh = new Set<string>();
+  private groupRefreshTimer: NodeJS.Timeout | null = null;
 
   constructor(private readonly config: AppConfig) {
     super();
@@ -241,11 +301,20 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     if (config.targetGroupJid) {
       this.activeGroupJids.add(normalizeJid(config.targetGroupJid));
     }
-    this.selfChatApprovalsEnabled = config.selfChatApprovalsEnabled;
   }
 
   public getStatus(): ConnectionStatus {
     return this.status;
+  }
+
+  public getConnectionInfo(): ConnectionInfo {
+    return {
+      status: this.status,
+      connectedSince: this.connectedSince,
+      reconnectAttempts: this.reconnectAttempts,
+      nextRetryAt: this.nextRetryAt,
+      lastDisconnect: this.lastDisconnect,
+    };
   }
 
   public getQrDataUrl(): string | null {
@@ -279,9 +348,6 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     }
   }
 
-  public setSelfChatApprovalsEnabled(enabled: boolean): void {
-    this.selfChatApprovalsEnabled = enabled;
-  }
 
   public markSentMessageId(id: string): void {
     this.sentMessageIds.add(id);
@@ -293,15 +359,109 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
 
   public async start(options?: { printTerminalQr?: boolean }): Promise<void> {
     this.stopped = false;
-    this.setStatus('connecting');
+    this.startOptions = options;
+    this.clearReconnectTimer();
+    this.setStatus(this.reconnectAttempts > 0 ? 'reconnecting' : 'connecting');
+    try {
+      await this.openSocket(options);
+    } catch (err) {
+      const reason = err instanceof Error ? err.message : String(err);
+      this.handleClose(null, `Failed to start socket: ${reason}`);
+    }
+  }
+
+  /** Fetch the WA web version once per process (with timeout) instead of on every reconnect. */
+  private async resolveVersion(): Promise<WAVersion | undefined> {
+    if (this.cachedVersion) return this.cachedVersion;
+    try {
+      const res = await Promise.race([
+        fetchLatestBaileysVersion(),
+        new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000).unref()),
+      ]);
+      if (res?.version) this.cachedVersion = res.version;
+    } catch {
+      // fall back to Baileys' bundled default version
+    }
+    return this.cachedVersion ?? undefined;
+  }
+
+  /** Close any previous socket and make its handlers inert so they can't fire twice. */
+  private teardownSocket(): void {
+    const old = this.sock;
+    this.sock = null;
+    this.socketGeneration++;
+    if (old) {
+      try {
+        old.end(undefined);
+      } catch {
+        // already closed
+      }
+    }
+  }
+
+  private clearReconnectTimer(): void {
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = null;
+    this.nextRetryAt = null;
+  }
+
+  private handleClose(code: number | null, reasonOverride?: string): void {
+    if (this.stableTimer) clearTimeout(this.stableTimer);
+    this.stableTimer = null;
+    this.connectedSince = null;
+    const reason = reasonOverride ?? describeDisconnectCode(code);
+    this.lastDisconnect = { code, reason, at: new Date().toISOString() };
+
+    if (code === DisconnectReason.loggedOut) {
+      this.teardownSocket();
+      this.setStatus('logged_out');
+      this.emit('disconnected', { code, reason, willRetry: false });
+      this.emit('logged_out');
+      return;
+    }
+    if (this.stopped) {
+      this.setStatus('disconnected');
+      return;
+    }
+
+    if (code !== DisconnectReason.restartRequired) this.reconnectAttempts++;
+    const delay = computeReconnectDelayMs(code, this.reconnectAttempts);
+    if (delay === null) {
+      this.teardownSocket();
+      this.setStatus('disconnected');
+      this.emit('disconnected', { code, reason, willRetry: false });
+      return;
+    }
+
+    this.nextRetryAt = new Date(Date.now() + delay).toISOString();
+    this.setStatus('reconnecting');
+    this.emit('disconnected', {
+      code,
+      reason,
+      willRetry: true,
+      attempt: this.reconnectAttempts,
+      delayMs: delay,
+    });
+    if (this.reconnectTimer) clearTimeout(this.reconnectTimer);
+    this.reconnectTimer = setTimeout(() => {
+      this.reconnectTimer = null;
+      if (!this.stopped) void this.start(this.startOptions);
+    }, delay);
+  }
+
+  private async openSocket(options?: { printTerminalQr?: boolean }): Promise<void> {
+    this.teardownSocket();
+    const generation = this.socketGeneration;
+    const isCurrent = () => generation === this.socketGeneration;
 
     const authDir = path.join(this.config.dataDir, 'auth');
     const { state, saveCreds } = await useMultiFileAuthState(authDir);
-    const { version } = await fetchLatestBaileysVersion();
+    const version = await this.resolveVersion();
+    if (!isCurrent() || this.stopped) return;
 
-    const logger = pino({ level: 'silent' });
+    const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL ?? 'silent' });
     const sock = makeWASocket({
-      version,
+      ...(version ? { version } : {}),
       auth: state,
       logger,
       printQRInTerminal: false,
@@ -314,6 +474,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
 
     // Live contact updates from WhatsApp
     sock.ev.on('contacts.upsert', (contacts) => {
+      if (!isCurrent()) return;
       const items: SyncedContactDirectoryItem[] = [];
       for (const c of contacts) {
         const jid = normalizeJid(c.id);
@@ -334,6 +495,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     });
 
     sock.ev.on('contacts.update', (updates) => {
+      if (!isCurrent()) return;
       const items: SyncedContactDirectoryItem[] = [];
       for (const c of updates) {
         if (!c.id) continue;
@@ -357,6 +519,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
 
     // Live newly joined / created groups
     sock.ev.on('groups.upsert', (groups) => {
+      if (!isCurrent()) return;
       const mapped: SyncedGroupDirectoryItem[] = groups.map((g) => ({
         jid: normalizeJid(g.id),
         subject: g.subject || g.id,
@@ -380,12 +543,14 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       }
     });
 
-    sock.ev.on('group-participants.update', () => {
-      // Refresh directory silently when group membership changes
-      void this.syncGroupsAndContacts().catch(() => {});
+    sock.ev.on('group-participants.update', (update) => {
+      if (!isCurrent()) return;
+      // Refresh ONLY the affected group (debounced), never the whole 300+ group directory.
+      this.queueGroupRefresh(update.id);
     });
 
     sock.ev.on('connection.update', async (update) => {
+      if (!isCurrent()) return;
       const { connection, lastDisconnect, qr } = update;
 
       if (qr) {
@@ -401,35 +566,31 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         this.qrDataUrl = null;
         const user = sock.user as { id?: string; lid?: string } | undefined;
         this.ownJids = [user?.id, user?.lid].map(normalizeJid).filter(Boolean);
+        this.connectedSince = new Date().toISOString();
+        this.clearReconnectTimer();
         this.setStatus('connected');
+        // Only reset the backoff once the link has proven stable for a minute, so a
+        // connect-then-drop loop still backs off instead of hammering WhatsApp.
+        if (this.stableTimer) clearTimeout(this.stableTimer);
+        this.stableTimer = setTimeout(() => {
+          this.stableTimer = null;
+          if (isCurrent() && this.status === 'connected') this.reconnectAttempts = 0;
+        }, 60_000);
+        this.stableTimer.unref();
+        // The orchestrator decides whether a full directory sync is actually needed.
         this.emit('connected', { ownJids: this.ownJids });
-        // Immediately auto-sync all WhatsApp groups & members on connect
-        void this.syncGroupsAndContacts().catch(() => {});
       }
 
       if (connection === 'close') {
-        const statusCode = (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output
-          ?.statusCode;
-        const loggedOut = statusCode === DisconnectReason.loggedOut;
-
-        if (loggedOut) {
-          this.setStatus('logged_out');
-          this.emit('logged_out');
-          return;
-        }
-
-        this.setStatus('disconnected');
-        if (!this.stopped) {
-          setTimeout(() => {
-            if (!this.stopped) {
-              void this.start(options);
-            }
-          }, 4000);
-        }
+        const statusCode =
+          (lastDisconnect?.error as { output?: { statusCode?: number } } | undefined)?.output?.statusCode ??
+          null;
+        this.handleClose(statusCode);
       }
     });
 
     sock.ev.on('messages.upsert', async (event) => {
+      if (!isCurrent()) return;
       // Only handle real-time messages; never process historical sync dumps
       if (event.type !== 'notify') return;
 
@@ -460,9 +621,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
           body: normalized.body,
           targetGroupJid: this.targetGroupJid,
           activeGroupJids: this.getActiveGroupJids(),
-          selfChatApprovalsEnabled: this.selfChatApprovalsEnabled,
           ownJids: this.ownJids,
-          approverJid: this.config.approverJid,
           sentMessageIds: this.sentMessageIds,
         });
 
@@ -478,9 +637,60 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
 
   public async stop(): Promise<void> {
     this.stopped = true;
-    this.sock?.end(undefined);
-    this.sock = null;
+    this.clearReconnectTimer();
+    if (this.stableTimer) clearTimeout(this.stableTimer);
+    if (this.groupRefreshTimer) clearTimeout(this.groupRefreshTimer);
+    this.stableTimer = null;
+    this.groupRefreshTimer = null;
+    this.teardownSocket();
+    this.connectedSince = null;
     this.setStatus('disconnected');
+  }
+
+  private queueGroupRefresh(groupJid: string): void {
+    if (!groupJid) return;
+    this.pendingGroupRefresh.add(groupJid);
+    if (this.groupRefreshTimer) return;
+    this.groupRefreshTimer = setTimeout(() => {
+      this.groupRefreshTimer = null;
+      void this.flushGroupRefresh();
+    }, 5_000);
+  }
+
+  private async flushGroupRefresh(): Promise<void> {
+    const ids = [...this.pendingGroupRefresh];
+    this.pendingGroupRefresh.clear();
+    if (!this.sock || this.status !== 'connected' || ids.length === 0) return;
+    const groups: SyncedGroupDirectoryItem[] = [];
+    for (const id of ids) {
+      try {
+        const g = await this.sock.groupMetadata(id);
+        const groupJid = normalizeJid(g.id);
+        groups.push({
+          jid: groupJid,
+          subject: g.subject || groupJid,
+          participantCount: g.participants?.length ?? 0,
+          participants: (g.participants ?? []).map((p) => {
+            const pJid = normalizeJid(p.id);
+            const phone = extractPhoneFromJid(pJid);
+            return {
+              jid: pJid,
+              phone,
+              displayName: this.contactCache.get(pJid)?.displayName ?? phone ?? pJid.split('@')[0],
+            };
+          }),
+        });
+      } catch {
+        // group may have been left/deleted; ignore
+      }
+    }
+    if (groups.length > 0) {
+      this.emit('directory_synced', {
+        groups,
+        contacts: [],
+        syncedAt: new Date().toISOString(),
+      } satisfies DirectorySyncResult);
+    }
   }
 
   public async listGroups(): Promise<GroupInfo[]> {
@@ -539,14 +749,12 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     }
 
     groups.sort((a, b) => a.subject.localeCompare(b.subject));
-    const result: DirectorySyncResult = {
+    // No event emitted here: the caller (orchestrator) persists the result exactly once.
+    return {
       groups,
       contacts: Array.from(contactsMap.values()),
       syncedAt,
     };
-
-    this.emit('directory_synced', result);
-    return result;
   }
 
   public async sendTyping(jid: string, durationMs = 900): Promise<void> {
@@ -555,6 +763,15 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       await this.sock.sendPresenceUpdate('composing', jid);
       await new Promise((r) => setTimeout(r, Math.min(durationMs, 2500)));
       await this.sock.sendPresenceUpdate('paused', jid);
+    } catch {
+      // Presence updates are non-critical
+    }
+  }
+
+  public async setTypingPresence(jid: string, typing: boolean): Promise<void> {
+    if (!this.sock || this.status !== 'connected') return;
+    try {
+      await this.sock.sendPresenceUpdate(typing ? 'composing' : 'paused', jid);
     } catch {
       // Presence updates are non-critical
     }
@@ -578,31 +795,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     return id;
   }
 
-  /**
-   * Single-use Outbound DM grant: mints a one-time grant for `targetJid`,
-   * sends ONE direct message, and immediately revokes the grant.
-   * Inbound DMs remain 100% blocked forever in classifyIncomingMessage().
-   */
-  public async sendOneTimeDm(targetJid: string, text: string): Promise<string | null> {
-    const norm = normalizeJid(targetJid);
-    if (!norm || isGroupJid(norm)) {
-      throw new Error('One-Time DM target must be an individual WhatsApp contact JID.');
-    }
-    const grantKey = `${norm}:${Date.now()}`;
-    this.pendingOneTimeDmGrants.add(grantKey);
-    try {
-      const id = await this.sendTextMessage(norm, text);
-      return id;
-    } finally {
-      this.pendingOneTimeDmGrants.delete(grantKey);
-    }
-  }
 
-  public async sendSelfChatMessage(text: string): Promise<string | null> {
-    const target = normalizeJid(this.config.approverJid) || this.getOwnJid();
-    if (!target) return null;
-    return this.sendTextMessage(target, text);
-  }
 
   private setStatus(status: ConnectionStatus): void {
     this.status = status;

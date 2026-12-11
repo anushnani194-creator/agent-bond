@@ -17,7 +17,6 @@
     "setup": "tsx src/index.ts --setup",
     "list-groups": "tsx src/index.ts --list-groups",
     "export": "tsx src/index.ts --export",
-    "simulate": "tsx src/simulation/runSimulation.ts",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"
   },

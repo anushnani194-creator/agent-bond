@@ -1,0 +1,30 @@
+# systemd *user* service for Agent Bond.
+# Install:
+#   mkdir -p ~/.config/systemd/user
+#   cp deploy/agent-bond.service ~/.config/systemd/user/
+#   systemctl --user daemon-reload
+#   systemctl --user enable --now agent-bond
+#   loginctl enable-linger "$USER"   # optional: keep running while logged out
+# Logs:  journalctl --user -u agent-bond -f
+#
+# Edit WorkingDirectory / ExecStart if your checkout or Node path differ.
+# Only ONE instance may run at a time: two instances share the same WhatsApp
+# login and kick each other off (disconnect code 440).
+
+[Unit]
+Description=Agent Bond (WhatsApp AI ops desk)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=%h/Projects/agent-bond
+ExecStart=%h/.local/share/mise/installs/node/24.24.0/bin/node dist/index.js
+Restart=always
+RestartSec=5
+# Give the app time to close the WhatsApp socket cleanly before SIGKILL.
+TimeoutStopSec=15
+Environment=NODE_ENV=production
+
+[Install]
+WantedBy=default.target

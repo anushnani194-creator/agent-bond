@@ -44,6 +44,29 @@ export class HumanResponder {
   }
 
   /**
+   * Shows WhatsApp's "typing…" in the group while Claude is thinking. WhatsApp clears the
+   * indicator after ~10-25s, so it is refreshed every 8s until `stop()` is called.
+   */
+  public startThinkingIndicator(groupJid: string): { stop: () => Promise<void> } {
+    if (!this.transport.setTypingPresence) {
+      return { stop: async () => {} };
+    }
+    let stopped = false;
+    void this.transport.setTypingPresence(groupJid, true);
+    const timer = setInterval(() => {
+      if (!stopped) void this.transport.setTypingPresence?.(groupJid, true);
+    }, 8_000);
+    return {
+      stop: async () => {
+        if (stopped) return;
+        stopped = true;
+        clearInterval(timer);
+        await this.transport.setTypingPresence?.(groupJid, false);
+      },
+    };
+  }
+
+  /**
    * Starts a natural delayed acknowledgment timer for heavy/slow tasks.
    * If cancelled before `delayMs`, nothing is sent (fast tasks get a single clean reply).
    * If `triggerNow()` is called (e.g. task paused for approval) or the timer elapses,

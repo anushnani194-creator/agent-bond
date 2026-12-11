@@ -1,43 +1,24 @@
-export type ControlSurfaceMode = 'auto' | 'force_self_chat' | 'web_only';
-export type PermissionTier = 'auto' | 'ask_me' | 'restricted';
-export type PermissionRuleType = 'tool' | 'skill' | 'topic';
 export type ScheduleCadence = 'once' | 'daily' | 'weekly' | 'monthly' | 'cron';
 export type ScheduleDeliveryMode = 'direct_send' | 'approval_first';
-
-export interface WorkingHoursSchedule {
-  enabled: boolean;
-  timezone: string;
-  days: number[];
-  startTime: string;
-  endTime: string;
-}
+export type AgentProvider = 'claude' | 'codex';
 
 export interface RuntimeControlSnapshot {
   masterPaused: boolean;
-  strictBlackoutPause: boolean;
-  fullAutoMode: boolean;
   debounceMs: number;
   ownerTriggerPrefix: string;
-  controlSurfaceMode: ControlSurfaceMode;
-  activeControlSurface: 'web' | 'self_chat';
-  webAppActive: boolean;
-  phoneTakeoverActive: boolean;
-  workingHours: WorkingHoursSchedule;
+  provider: AgentProvider;
+  fallbackEnabled: boolean;
   rateLimitedUntil: string | null;
-  dailyDigestEnabled: boolean;
-  dailyDigestTime: string;
 }
 
-export interface DigestStats {
-  activeGroups: number;
-  tasksCompleted: number;
-  approvalsPending: number;
-  approvalsResolved: number;
-  overnightPending: number;
-  restrictedBlocked: number;
-  oneTimeDmsSent: number;
-  documentsLogged: number;
-  totalLoggedAmount: number;
+export interface ToolCheck {
+  name: string;
+  status: string;
+  binaryPath?: string | null;
+  version: string | null;
+  detail: string;
+  installHint?: string | null;
+  authHint?: string | null;
 }
 
 export interface StatusPayload {
@@ -45,30 +26,30 @@ export interface StatusPayload {
     checkedAt: string;
     distro: { name: string; family: string; packageManager: string };
     nodeVersion: string;
-    claude: { status: string; version: string | null; detail: string };
-    ffmpeg: { status: string; version: string | null; detail: string };
-    whisper: { status: string; version: string | null; detail: string };
+    claude: ToolCheck;
+    codex?: ToolCheck;
+    ffmpeg: ToolCheck;
+    whisper: ToolCheck;
     allCoreReady: boolean;
     voiceReady: boolean;
   };
   setupSteps: Array<{ id: string; title: string; status: string; detail: string; command?: string }>;
   whatsapp: {
-    status: string;
+    status: WhatsAppStatus;
     qrDataUrl: string | null;
     ownJid: string | null;
-    targetGroupJid: string;
-    activeGroupJids: string[];
+    connection: WhatsAppConnectionInfo | null;
+    enabled?: boolean;
+    lastDirectorySyncAt: string | null;
   };
   queue: { pending: number; processing: boolean };
   control: RuntimeControlSnapshot;
-  digest: DigestStats;
   counts: {
     activeGroups: number;
     totalGroups: number;
     totalContacts: number;
     pendingApprovals: number;
-    overnightPending: number;
-    restrictedUnacked: number;
+    pendingPermissions: number;
   };
 }
 
@@ -82,9 +63,6 @@ export interface SyncedGroup {
   replyToOwnerTriggers: boolean;
   toneInstructions: string;
   replySignature: string;
-  enabledSkillsJson: string;
-  workingHoursJson: string | null;
-  retentionDays: number;
   participantCount: number;
   syncedAt: string;
 }
@@ -114,36 +92,6 @@ export interface ApprovalItem {
   createdAt: string;
 }
 
-export interface OvernightItem {
-  id: number;
-  messageId: number;
-  groupJid: string;
-  senderName: string;
-  preview: string;
-  status: string;
-  createdAt: string;
-}
-
-export interface RestrictedAlert {
-  id: number;
-  groupJid: string;
-  senderName: string;
-  matchedRule: string;
-  excerpt: string;
-  acknowledged: boolean;
-  createdAt: string;
-}
-
-export interface PermissionRule {
-  id: number;
-  tier: PermissionTier;
-  scopeGroupJid: string | null;
-  ruleType: PermissionRuleType;
-  pattern: string;
-  description: string;
-  enabled: boolean;
-}
-
 export interface ScheduledJob {
   id: number;
   name: string;
@@ -159,18 +107,6 @@ export interface ScheduledJob {
   nextRunAt: string | null;
   lastRunAt: string | null;
   lastStatus: string | null;
-}
-
-export interface LearningProposal {
-  id: number;
-  targetType: string;
-  targetPath: string;
-  title: string;
-  rationale: string;
-  beforeContent: string;
-  proposedContent: string;
-  status: string;
-  createdAt: string;
 }
 
 export interface DocumentItem {
@@ -197,13 +133,114 @@ export interface ActivityLog {
   createdAt: string;
 }
 
-export interface OneTimeDmLog {
+export type WhatsAppStatus =
+  | 'disconnected'
+  | 'connecting'
+  | 'reconnecting'
+  | 'qr_ready'
+  | 'connected'
+  | 'logged_out';
+
+export interface WhatsAppConnectionInfo {
+  status: WhatsAppStatus;
+  connectedSince: string | null;
+  reconnectAttempts: number;
+  nextRetryAt: string | null;
+  lastDisconnect: { code: number | null; reason: string; at: string } | null;
+}
+
+export interface ApprovalView extends ApprovalItem {
+  isPreview: boolean;
+  groupSubject: string;
+  groupHandle?: string;
+  messageBody: string;
+}
+
+export interface FeedMessage {
   id: number;
-  recipientJid: string;
-  recipientName: string;
-  handleUsed: string;
-  prompt: string;
-  messageSent: string;
-  status: string;
+  groupJid: string;
+  role: 'member' | 'owner' | 'agent';
+  senderName: string;
+  mediaType: string;
+  body: string;
+  transcript: string | null;
+  hasAttachment: boolean;
+  attachmentName: string | null;
+  timestampMs: number;
+  /** null = the agent never looked at it; 'ignored' = read, no reply needed */
+  taskStatus: string | null;
+}
+
+export interface OwnerChatEntry {
+  id: number;
+  role: 'owner' | 'agent';
+  text: string;
+  meta: { ok?: boolean; action?: string; targetJid?: string; approvalId?: number; permissionRequestId?: number } | null;
+  createdMs: number;
+}
+
+export interface FeedPayload {
+  messages: FeedMessage[];
+  ownerChat: OwnerChatEntry[];
+  approvals: ApprovalView[];
+  permissions: PermissionRequestView[];
+  processingGroups: string[];
+}
+
+/** A tool call the agent's CLI refused because it isn't allowed yet — waiting for the Owner. */
+export interface PermissionRequestView {
+  id: number;
+  provider: AgentProvider;
+  sessionId: string;
+  tools: Array<{ tool: string; input: unknown; label: string }>;
+  origin: 'group' | 'owner_chat';
+  groupJid: string | null;
+  taskId: number | null;
+  messageId: number | null;
+  summary: string;
+  status: 'pending' | 'allowed' | 'denied';
   createdAt: string;
+  resolvedAt: string | null;
+  groupSubject: string | null;
+  messageBody: string | null;
+  senderName: string | null;
+}
+
+export type PermissionDecision = 'allow_once' | 'allow_always' | 'deny';
+
+export interface ConnectorInfo {
+  name: string;
+  label: string;
+  toolPrefix: string;
+  source: 'claude.ai' | 'local';
+  status: 'connected' | 'needs_auth' | 'failed' | 'unknown';
+}
+
+export interface ConnectorsPayload {
+  checking: boolean;
+  checkedAt: string | null;
+  items: ConnectorInfo[];
+  error: string | null;
+}
+
+export interface ProviderInfo {
+  cli: ToolCheck | null;
+  model: string;
+  models: Array<{ id: string; label: string; hint: string }>;
+}
+
+export interface AgentOverview {
+  provider: AgentProvider;
+  fallbackEnabled: boolean;
+  rateLimitedUntil: string | null;
+  providers: Record<AgentProvider, ProviderInfo>;
+  whatsapp: {
+    enabled: boolean;
+    status: WhatsAppStatus;
+    ownJid: string | null;
+    qrDataUrl: string | null;
+    connection: WhatsAppConnectionInfo | null;
+  };
+  allowedTools: Array<{ id: string; label: string }>;
+  skills: Array<{ name: string; description: string }>;
 }

@@ -1,12 +1,10 @@
 import { EventEmitter } from 'node:events';
-import { isWithinWorkingHours, type RuntimeControlPlane } from '../control/runtimeState.js';
+import type { RuntimeControlPlane } from '../control/runtimeState.js';
 import type { BondDatabase } from '../storage/db.js';
 import type { ScheduledJobRecord } from '../types.js';
 
 export interface SchedulerJobExecutor {
   executeScheduledJob(job: ScheduledJobRecord): Promise<string>;
-  sendDailyDigest?(summaryText: string): Promise<void>;
-  sendApprovalReminder?(approvalId: number, senderName: string): Promise<void>;
 }
 
 function parseCronField(field: string, min: number, max: number): Set<number> | null {
@@ -185,8 +183,6 @@ function parseDow(token: string): number {
 export class BondScheduler extends EventEmitter {
   private timer: NodeJS.Timeout | null = null;
   private running = false;
-  private lastDigestDate = '';
-  private readonly remindedApprovals = new Set<number>();
 
   constructor(
     private readonly db: BondDatabase,
@@ -246,10 +242,6 @@ export class BondScheduler extends EventEmitter {
         if (Number.isNaN(nextMs) || nextMs > now.getTime()) continue;
 
         const group = job.groupJid ? this.db.getSyncedGroup(job.groupJid) : null;
-        const schedule = this.runtimeState.getEffectiveWorkingHours(group);
-        if (!job.runDuringSleep && !isWithinWorkingHours(schedule, now)) {
-          continue;
-        }
 
         if (group && (!group.isActive || group.isPaused)) {
           continue;
@@ -259,9 +251,6 @@ export class BondScheduler extends EventEmitter {
         executedIds.push(job.id);
       }
 
-      await this.checkApprovalReminders(now);
-      await this.checkDailyDigest(now);
-
       return { executedIds };
     } finally {
       this.running = false;
@@ -269,7 +258,7 @@ export class BondScheduler extends EventEmitter {
   }
 
   /**
-   * Manual "Run Now" test trigger from Web UI or Self-Chat `/runjob <id>`.
+   * Manual "Run now" from the Schedules page.
    */
   public async runJobNow(jobId: number): Promise<string> {
     if (this.runtimeState.isMasterPaused()) {
@@ -323,44 +312,4 @@ export class BondScheduler extends EventEmitter {
     }
   }
 
-  private async checkApprovalReminders(now: Date): Promise<void> {
-    if (!this.executor.sendApprovalReminder) return;
-    const pending = this.db.listApprovals('pending', 50);
-    const dayMs = 24 * 60 * 60 * 1000;
-
-    for (const a of pending) {
-      if (this.remindedApprovals.has(a.id)) continue;
-      const createdMs = new Date(a.createdAt.includes('T') ? a.createdAt : `${a.createdAt}Z`).getTime();
-      if (!Number.isNaN(createdMs) && now.getTime() - createdMs >= dayMs) {
-        this.remindedApprovals.add(a.id);
-        await this.executor.sendApprovalReminder(a.id, a.senderName).catch(() => {});
-      }
-    }
-  }
-
-  private async checkDailyDigest(now: Date): Promise<void> {
-    if (!this.executor.sendDailyDigest) return;
-    const state = this.runtimeState.getSnapshot();
-    if (!state.dailyDigestEnabled) return;
-
-    const todayKey = now.toISOString().slice(0, 10);
-    if (this.lastDigestDate === todayKey) return;
-
-    const [targetH, targetM] = parseTimeHM(state.dailyDigestTime || '20:00');
-    if (now.getHours() > targetH || (now.getHours() === targetH && now.getMinutes() >= targetM)) {
-      this.lastDigestDate = todayKey;
-      const stats = this.db.getDailyDigestStats();
-      const summaryText = [
-        `Daily Owner Digest (${todayKey}):`,
-        `• Active groups: ${stats.activeGroups}`,
-        `• Tasks completed: ${stats.tasksCompleted}`,
-        `• Pending approvals: ${stats.approvalsPending}`,
-        `• Restricted alerts blocked: ${stats.restrictedBlocked}`,
-        `• Overnight items waiting: ${stats.overnightPending}`,
-        `• 1-time DMs sent: ${stats.oneTimeDmsSent}`,
-        `• Documents logged: ${stats.documentsLogged}`,
-      ].join('\n');
-      await this.executor.sendDailyDigest(summaryText).catch(() => {});
-    }
-  }
 }
