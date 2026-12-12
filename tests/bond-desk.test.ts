@@ -94,6 +94,9 @@ function setup() {
   const group: string[] = [];
   const self: Array<{ id: string; text: string; quoted?: string }> = [];
   let deskJid: string | null = DESK;
+  const polls: Array<{ id: string; name: string; options: string[] }> = [];
+  /** The option the Owner taps in the next poll vote. */
+  const vote: string[] = [];
   const transport: WhatsAppTransport = {
     getStatus: () => 'connected',
     getQrDataUrl: () => null,
@@ -112,6 +115,12 @@ function setup() {
       return id;
     },
     editSelfMessage: async () => true,
+    sendSelfPoll: async (name, options) => {
+      const id = `p-${polls.length + 1}`;
+      polls.push({ id, name, options });
+      return { id, secret: Buffer.alloc(32).toString('base64') };
+    },
+    readPollVote: () => (vote.length ? [vote[0]] : []),
     getOwnerDeskJid: () => deskJid,
     setOwnerDeskJid: (jid) => {
       deskJid = jid;
@@ -164,8 +173,39 @@ function setup() {
     timestampMs: Date.now() + n,
     quotedWaMessageId: null,
   });
-  return { config, db, runtime, orch, desk, group, self, outputs, calls, inDesk, member, transport };
+  const tap = async (pollId: string, option: string) => {
+    vote.splice(0, vote.length, option);
+    await desk.handlePollVote({ pollId, vote: { encPayload: new Uint8Array(1), encIv: new Uint8Array(1) }, voterJid: OWN });
+  };
+  return { config, db, runtime, orch, desk, group, self, outputs, calls, inDesk, member, transport, polls, tap };
 }
+
+describe('tap-to-answer buttons in the Desk', () => {
+  it('sends a test poll and confirms when I tap it', async () => {
+    const { desk, self, polls, tap } = setup();
+    await desk.sendTest();
+    expect(self.at(-1)?.text).toContain('send *hi*');
+    expect(polls.at(-1)?.options).toEqual(['👍 Yes, I can tap it', '👎 No']);
+    await tap(polls.at(-1)!.id, '👍 Yes, I can tap it');
+    expect(self.at(-1)?.text).toContain('The buttons work');
+  });
+
+  it('asks permission with Allow / Always / No buttons, and a tap continues the job', async () => {
+    const { db, desk, self, outputs, calls, inDesk, polls, tap } = setup();
+    outputs.push(out(null, { meta: { provider: 'claude', sessionId: 's1', permissionRequests: [{ tool: 'Write', input: { title: 'Q3 report' } }] } }));
+    await desk.handleIncoming(inDesk('make the Q3 report'), { desk: true });
+    expect(self.at(-1)?.text).toContain('Permission');
+    const poll = polls.at(-1)!;
+    expect(poll.options).toEqual(['✅ Yes, this once', '⏩ Yes, finish the whole job', '♾️ Always allow', '❌ No']);
+
+    outputs.push(out('Q3 report is ready.'));
+    await tap(poll.id, '✅ Yes, this once');
+    await settle();
+    expect(calls[1].resume?.sessionId).toBe('s1');
+    expect(db.listPermissionRequests('pending')).toHaveLength(0);
+    expect(self.at(-1)?.text).toBe('🤖 Q3 report is ready.');
+  });
+});
 
 describe('talking to Bond in the Desk', () => {
   it('answers plain messages without a #, and still accepts an old-habit # or @bond', async () => {
@@ -267,8 +307,30 @@ describe('choosing the Desk in the app', () => {
     const groups = (await (await fetch(`${base}/api/groups?synced=1`, { headers })).json()) as { deskJid: string | null };
     expect(groups.deskJid).toBe(DESK);
 
+    const agent = (await (await fetch(`${base}/api/agent`, { headers })).json()) as { desk: { subject: string }; deskCandidates: Array<{ jid: string }> };
+    expect(agent.desk.subject).toBe('Bond Desk');
+    expect(agent.deskCandidates.map((c) => c.jid)).toEqual([DESK]);
+
     expect((await post('/api/whatsapp/desk', { jid: null })).status).toBe(200);
     expect(transport.getOwnerDeskJid!()).toBeNull();
     expect(db.getSetting(OWNER_DESK_SETTING)).toBe('');
+
+    // "Create Bond Desk for me": WhatsApp makes the group, Bond remembers it as the Desk.
+    const NEW = '120363000000000555@g.us';
+    transport.createOwnerDesk = async (subject) => ({ jid: NEW, subject, participantCount: 1 });
+    const made = await post('/api/whatsapp/desk/create', {});
+    expect(made.status).toBe(200);
+    expect(db.getSyncedGroup(NEW)?.subject).toBe('Bond Desk');
+    expect(db.getSetting(OWNER_DESK_SETTING)).toBe(NEW);
+    expect(transport.getOwnerDeskJid!()).toBe(NEW);
+
+    // If WhatsApp refuses, the Desk stays as it was and the error explains the manual way.
+    transport.createOwnerDesk = async () => {
+      throw new Error('bad-request');
+    };
+    const refused = await post('/api/whatsapp/desk/create', {});
+    expect(refused.status).toBe(502);
+    expect(((await refused.json()) as { error: string }).error).toContain('New group');
+    expect(transport.getOwnerDeskJid!()).toBe(NEW);
   });
 });

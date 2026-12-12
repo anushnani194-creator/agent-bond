@@ -295,6 +295,21 @@ export class ControlCenterServer {
   }
 
   /** Permission request + human labels for the UI. */
+  /** Makes a synced single-member group the Bond Desk. It stays until the Owner changes it. */
+  private useAsDesk(jid: string): { status: number; body: Record<string, unknown> } {
+    const group = jid.endsWith('@g.us') ? this.deps.db.getSyncedGroup(jid) : null;
+    if (!group) return { status: 404, body: { error: 'Group not found — refresh the group list from WhatsApp first.' } };
+    if (group.participantCount > 1) {
+      return { status: 409, body: { error: `“${group.subject}” has ${group.participantCount} members. The Bond Desk must be a group with only you in it.` } };
+    }
+    if (group.isActive) this.deps.db.updateGroupConfig(jid, { isActive: false });
+    this.deps.orchestrator.refreshTransportActiveGroups();
+    this.deps.db.setSetting(OWNER_DESK_SETTING, jid);
+    this.deps.transport.setOwnerDeskJid?.(jid);
+    this.deps.orchestrator.log('info', 'whatsapp', `“${group.subject}” is now your Bond Desk — everything you send there goes to the agent.`);
+    return { status: 200, body: { ok: true, desk: { jid, subject: group.subject } } };
+  }
+
   /** The Bond Desk group, with a warning when someone else has joined it. */
   private deskInfo(): { jid: string; subject: string; participantCount: number; warning: string | null } | null {
     const jid = this.deps.transport.getOwnerDeskJid?.() ?? null;
@@ -943,6 +958,10 @@ export class ControlCenterServer {
         rateLimitedUntil: rt.getRateLimitedUntilIso(),
         whatsappAsk: { enabled: rt.isWhatsAppAskEnabled(), graceMs: rt.getWhatsAppAskGraceMs(), available: Boolean(this.deps.selfChat) },
         desk: this.deskInfo(),
+        deskCandidates: this.deps.db
+          .listSyncedGroups()
+          .filter((g) => g.participantCount <= 1)
+          .map((g) => ({ jid: g.jid, subject: g.subject })),
         providers: {
           claude: {
             cli: preflight.claude,
@@ -1020,21 +1039,36 @@ export class ControlCenterServer {
         sendJson(res, 200, { ok: true, desk: null });
         return;
       }
-      const group = jid.endsWith('@g.us') ? this.deps.db.getSyncedGroup(jid) : null;
-      if (!group) {
-        sendJson(res, 404, { error: 'Group not found — tap Sync on the Groups page first.' });
+      const result = this.useAsDesk(jid);
+      sendJson(res, result.status, result.body);
+      return;
+    }
+
+    // "Create it for me": Bond makes a group with only the Owner in it and uses it as the Desk.
+    if (method === 'POST' && url.pathname === '/api/whatsapp/desk/create') {
+      const body = await readJsonBody(req);
+      const subject = (typeof body['subject'] === 'string' && body['subject'].trim()) || 'Bond Desk';
+      if (!this.deps.transport.createOwnerDesk) {
+        sendJson(res, 501, { error: 'This WhatsApp connection cannot create groups.' });
         return;
       }
-      if (group.participantCount > 1) {
-        sendJson(res, 409, { error: `“${group.subject}” has ${group.participantCount} members. The Bond Desk must be a group with only you in it.` });
+      if (this.deps.transport.getStatus() !== 'connected') {
+        sendJson(res, 409, { error: 'Connect WhatsApp first.' });
         return;
       }
-      if (group.isActive) this.deps.db.updateGroupConfig(jid, { isActive: false });
-      this.deps.orchestrator.refreshTransportActiveGroups();
-      this.deps.db.setSetting(OWNER_DESK_SETTING, jid);
-      this.deps.transport.setOwnerDeskJid(jid);
-      this.deps.orchestrator.log('info', 'whatsapp', `“${group.subject}” is now your Bond Desk — everything you send there goes to the agent.`);
-      sendJson(res, 200, { ok: true, desk: { jid, subject: group.subject } });
+      let created: { jid: string; subject: string; participantCount: number };
+      try {
+        created = await this.deps.transport.createOwnerDesk(subject.slice(0, 100));
+      } catch (err) {
+        sendJson(res, 502, {
+          error: `WhatsApp didn’t let me create the group (${err instanceof Error ? err.message : String(err)}). Make it on your phone instead: New group → add one contact → create → remove that contact. Then refresh and choose it here.`,
+        });
+        return;
+      }
+      this.deps.db.upsertSyncedGroup({ jid: created.jid, subject: created.subject, participantCount: created.participantCount });
+      const result = this.useAsDesk(created.jid);
+      if (result.status === 200) await this.deps.selfChat?.sendTest().catch(() => {});
+      sendJson(res, result.status, result.body);
       return;
     }
 

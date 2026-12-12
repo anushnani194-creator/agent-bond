@@ -186,6 +186,8 @@ export interface WhatsAppTransport {
   /** The Bond Desk group: the Owner's private channel instead of the self-chat (null = self-chat). */
   getOwnerDeskJid?(): string | null;
   setOwnerDeskJid?(jid: string | null): void;
+  /** Creates a group with only the Owner in it (WhatsApp may refuse; then it is made by hand). */
+  createOwnerDesk?(subject: string): Promise<{ jid: string; subject: string; participantCount: number }>;
 }
 
 export function normalizeJid(jid: string | null | undefined): string {
@@ -799,6 +801,14 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     this.teardownSocket();
     this.connectedSince = null;
     this.setStatus('disconnected');
+  }
+
+  /** Creates a WhatsApp group with only the Owner in it, to use as the Bond Desk. */
+  public async createOwnerDesk(subject: string): Promise<{ jid: string; subject: string; participantCount: number }> {
+    if (!this.sock || this.status !== 'connected') throw new Error('WhatsApp is not connected.');
+    const g = await this.sock.groupCreate(subject, []);
+    const jid = normalizeJid(g.id);
+    return { jid, subject: g.subject || subject, participantCount: Math.max(1, g.participants?.length ?? 1) };
   }
 
   private queueGroupRefresh(groupJid: string): void {

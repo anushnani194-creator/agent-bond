@@ -62,7 +62,11 @@ const POLL = {
   no: '❌ No',
   send: '✅ Send it',
   skip: '❌ Don’t send',
+  testYes: '👍 Yes, I can tap it',
+  testNo: '👎 No',
 } as const;
+/** Poll "notice" id for the Agent page's test poll (real notices start at 1). */
+const TEST_POLL = 0;
 const POLL_WORDS: Record<string, string> = {
   [POLL.once]: 'yes',
   [POLL.task]: 'task',
@@ -136,11 +140,21 @@ export class SelfChatDesk {
     this.flushTimer = null;
   }
 
-  /** "Send a test" on the Agent page. */
+  /** "Send a test" on the Agent page: a message, plus a poll to check the tap-to-answer buttons. */
   public async sendTest(): Promise<void> {
     await this.send(
       `${P} *Agent Bond test*\nIf your phone showed a notification for this, you'll get my questions here when you're away.\nTry it: send ${this.deskOn() ? '*hi*' : '*# hi*'}`
     );
+    if (!this.deps.transport.sendSelfPoll) return;
+    try {
+      const options = [POLL.testYes, POLL.testNo];
+      const poll = await this.deps.transport.sendSelfPoll('Can you tap these? This is how you’ll allow or decline things', options);
+      if (!poll) return;
+      this.agentMessageIds.add(poll.id);
+      this.savePoll(poll.id, { secret: poll.secret, options, noticeId: TEST_POLL, atMs: Date.now() });
+    } catch (err) {
+      this.deps.orchestrator.log('warn', 'whatsapp', `Could not send the test buttons: ${String(err)}`);
+    }
   }
 
   // ------------------------------------------------------------------ outgoing notices
@@ -230,14 +244,18 @@ export class SelfChatDesk {
       const poll = await this.deps.transport.sendSelfPoll(title, options);
       if (!poll) return;
       this.agentMessageIds.add(poll.id);
-      const polls = this.polls();
-      polls[poll.id] = { secret: poll.secret, options, noticeId: notice.id, atMs: Date.now() };
-      const ids = Object.keys(polls).sort((a, b) => polls[b].atMs - polls[a].atMs);
-      for (const old of ids.slice(200)) delete polls[old];
-      this.deps.db.setSetting('self_chat_polls', JSON.stringify(polls));
+      this.savePoll(poll.id, { secret: poll.secret, options, noticeId: notice.id, atMs: Date.now() });
     } catch (err) {
       this.deps.orchestrator.log('warn', 'whatsapp', `Could not send the answer buttons: ${String(err)}`);
     }
+  }
+
+  private savePoll(id: string, entry: { secret: string; options: string[]; noticeId: number; atMs: number }): void {
+    const polls = this.polls();
+    polls[id] = entry;
+    const ids = Object.keys(polls).sort((a, b) => polls[b].atMs - polls[a].atMs);
+    for (const old of ids.slice(200)) delete polls[old];
+    this.deps.db.setSetting('self_chat_polls', JSON.stringify(polls));
   }
 
   private polls(): Record<string, { secret: string; options: string[]; noticeId: number; atMs: number }> {
@@ -255,6 +273,16 @@ export class SelfChatDesk {
     const chosen = this.deps.transport.readPollVote({ id: v.pollId, secret: poll.secret, options: poll.options }, v.vote, v.voterJid);
     if (chosen === null) {
       this.deps.orchestrator.log('warn', 'whatsapp', 'Could not read your poll answer — reply yes / no instead.');
+      return;
+    }
+    if (poll.noticeId === TEST_POLL) {
+      if (chosen.length) {
+        await this.sendSafe(
+          chosen[0] === POLL.testYes
+            ? `${P} ✅ The buttons work. When I need your OK, tap *Yes, this once*, *Finish the whole job*, *Always allow* or *No* — or just reply yes / no.`
+            : `${P} No problem — reply *yes* or *no* to my questions instead, or react 👍 / 👎.`
+        );
+      }
       return;
     }
     const words = chosen.length ? POLL_WORDS[chosen[0]] : null;
