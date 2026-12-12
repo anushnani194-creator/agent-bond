@@ -327,7 +327,7 @@ export function buildAgentPrompt(ctx: AgentRunContext): string {
 function buildOwnerChatPrompt(ctx: AgentRunContext): string {
   const oc = ctx.ownerChat!;
   return [
-    'The Owner is talking to you privately (in the Agent Bond app or their WhatsApp self-chat) — not in any group.',
+    'The Owner is talking to you privately (in the Agent Bond app, their WhatsApp Bond Desk, or their self-chat) — not in any team group.',
     nowLine(),
     ...COMMON_RULES,
     ...PRIVATE_ABILITIES,

@@ -6,7 +6,7 @@ import { ensureWorkspaceInitialized, loadConfig } from './config.js';
 import { syncPermissionsFromPolicy } from './agent/agentSettings.js';
 import { ProviderBrain } from './control/providerAdapter.js';
 import { RuntimeControlPlane } from './control/runtimeState.js';
-import { SelfChatDesk } from './whatsapp/selfChat.js';
+import { OWNER_DESK_SETTING, SelfChatDesk } from './whatsapp/selfChat.js';
 import { ProactiveEngine } from './agent/proactiveEngine.js';
 import { spawn } from 'node:child_process';
 import { KeepAwake } from './system/keepAwake.js';
@@ -114,6 +114,7 @@ async function main(): Promise<void> {
 
   // Load any previously activated groups into gateway allowlist on startup
   orchestrator.refreshTransportActiveGroups();
+  gateway.setOwnerDeskJid(db.getSetting(OWNER_DESK_SETTING));
 
   // The Owner's WhatsApp "Message yourself" chat: asks for OKs when away, `@bond …` to talk to the agent.
   // The agent acting on its own: briefs, inbox/money watch, its follow-ups, nightly backups.
@@ -183,8 +184,8 @@ async function main(): Promise<void> {
   waWatch.unref();
 
   gateway.on('routed_message', ({ route, message }) => {
-    if (route.kind === 'owner_self_chat') {
-      void selfChat.handleIncoming(message).catch((err) => orchestrator.log('error', 'whatsapp', `Self-chat: ${String(err)}`));
+    if (route.kind === 'owner_self_chat' || route.kind === 'owner_desk') {
+      void selfChat.handleIncoming(message, { desk: route.kind === 'owner_desk' }).catch((err) => orchestrator.log('error', 'whatsapp', `Self-chat: ${String(err)}`));
       return;
     }
     void orchestrator.handleRoutedMessage(route, message);

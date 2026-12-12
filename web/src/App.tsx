@@ -71,6 +71,7 @@ export const App: React.FC = () => {
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [groups, setGroups] = useState<SyncedGroup[]>([]);
+  const [deskJid, setDeskJid] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [prefill, setPrefill] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -98,10 +99,11 @@ export const App: React.FC = () => {
     try {
       const [st, g] = await Promise.all([
         apiFetch<StatusPayload>('/api/status'),
-        apiFetch<{ syncedGroups: SyncedGroup[] }>('/api/groups?synced=1'),
+        apiFetch<{ syncedGroups: SyncedGroup[]; deskJid?: string | null }>('/api/groups?synced=1'),
       ]);
       setStatus(st);
       setGroups(g.syncedGroups ?? []);
+      setDeskJid(g.deskJid ?? null);
       setAuthed(true);
     } catch (err) {
       if (err instanceof Error && err.message === 'UNAUTHORIZED') setAuthed(false);
@@ -370,6 +372,7 @@ export const App: React.FC = () => {
           {route.screen === 'groups' && (
             <GroupsPage
               groups={groups}
+              deskJid={deskJid}
               status={status}
               focusJid={route.focus}
               onOpenChat={(jid) => navigate({ screen: 'chat', group: jid })}

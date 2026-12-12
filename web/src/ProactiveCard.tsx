@@ -127,7 +127,7 @@ export const ProactiveCard: React.FC<{ onToast: (msg: string) => void }> = ({ on
     >
       <p className="m-0 -mt-1 text-[13px] text-zinc-600">
         Like a teammate who doesn’t wait to be asked: it checks things on a schedule and follows up on promises. It messages you
-        (here and in your WhatsApp self-chat) only when something needs you. Questions that need your OK always come through.
+        (here and on WhatsApp — your Bond Desk, or your self-chat if you have none) only when something needs you. Questions that need your OK always come through.
       </p>
 
       <div className="flex flex-wrap items-center gap-2 rounded-xl bg-stone-50 px-3 py-2.5 text-[13px]">
@@ -267,7 +267,7 @@ export const ProactiveCard: React.FC<{ onToast: (msg: string) => void }> = ({ on
         </div>
         <p className="m-0 mb-1.5 px-0.5 text-[12px] text-zinc-600">
           In groups, it looks things up and makes drafts for these people without asking you. Money, sending email, sharing and
-          deleting still come to you. On WhatsApp: <code>#trust Sai</code>.
+          deleting still come to you. On WhatsApp: <code>trust Sai</code> in your Bond Desk (<code>#trust Sai</code> in the self-chat).
         </p>
         <div className="flex flex-wrap gap-1.5">
           {(trust?.trusted ?? []).map((p) => (

@@ -32,6 +32,9 @@ export interface SelfChatDeps {
   mergeWindowMs?: number;
 }
 
+/** Settings key holding the Bond Desk group's id. */
+export const OWNER_DESK_SETTING = 'owner_desk_jid';
+
 type Key = `${SelfChatNoticeKind}:${number}`;
 
 function riskWords(p: PermissionRequestRecord): string {
@@ -59,7 +62,11 @@ const POLL = {
   no: '❌ No',
   send: '✅ Send it',
   skip: '❌ Don’t send',
+  testYes: '👍 Yes, I can tap it',
+  testNo: '👎 No',
 } as const;
+/** Poll "notice" id for the Agent page's test poll (real notices start at 1). */
+const TEST_POLL = 0;
 const POLL_WORDS: Record<string, string> = {
   [POLL.once]: 'yes',
   [POLL.task]: 'task',
@@ -133,11 +140,21 @@ export class SelfChatDesk {
     this.flushTimer = null;
   }
 
-  /** "Send a test" on the Agent page. */
+  /** "Send a test" on the Agent page: a message, plus a poll to check the tap-to-answer buttons. */
   public async sendTest(): Promise<void> {
     await this.send(
-      `${P} *Agent Bond test*\nIf your phone showed a notification for this, you'll get my questions here when you're away.\nTry it: send *# hi*`
+      `${P} *Agent Bond test*\nIf your phone showed a notification for this, you'll get my questions here when you're away.\nTry it: send ${this.deskOn() ? '*hi*' : '*# hi*'}`
     );
+    if (!this.deps.transport.sendSelfPoll) return;
+    try {
+      const options = [POLL.testYes, POLL.testNo];
+      const poll = await this.deps.transport.sendSelfPoll('Can you tap these? This is how you’ll allow or decline things', options);
+      if (!poll) return;
+      this.agentMessageIds.add(poll.id);
+      this.savePoll(poll.id, { secret: poll.secret, options, noticeId: TEST_POLL, atMs: Date.now() });
+    } catch (err) {
+      this.deps.orchestrator.log('warn', 'whatsapp', `Could not send the test buttons: ${String(err)}`);
+    }
   }
 
   // ------------------------------------------------------------------ outgoing notices
@@ -227,14 +244,18 @@ export class SelfChatDesk {
       const poll = await this.deps.transport.sendSelfPoll(title, options);
       if (!poll) return;
       this.agentMessageIds.add(poll.id);
-      const polls = this.polls();
-      polls[poll.id] = { secret: poll.secret, options, noticeId: notice.id, atMs: Date.now() };
-      const ids = Object.keys(polls).sort((a, b) => polls[b].atMs - polls[a].atMs);
-      for (const old of ids.slice(200)) delete polls[old];
-      this.deps.db.setSetting('self_chat_polls', JSON.stringify(polls));
+      this.savePoll(poll.id, { secret: poll.secret, options, noticeId: notice.id, atMs: Date.now() });
     } catch (err) {
       this.deps.orchestrator.log('warn', 'whatsapp', `Could not send the answer buttons: ${String(err)}`);
     }
+  }
+
+  private savePoll(id: string, entry: { secret: string; options: string[]; noticeId: number; atMs: number }): void {
+    const polls = this.polls();
+    polls[id] = entry;
+    const ids = Object.keys(polls).sort((a, b) => polls[b].atMs - polls[a].atMs);
+    for (const old of ids.slice(200)) delete polls[old];
+    this.deps.db.setSetting('self_chat_polls', JSON.stringify(polls));
   }
 
   private polls(): Record<string, { secret: string; options: string[]; noticeId: number; atMs: number }> {
@@ -252,6 +273,16 @@ export class SelfChatDesk {
     const chosen = this.deps.transport.readPollVote({ id: v.pollId, secret: poll.secret, options: poll.options }, v.vote, v.voterJid);
     if (chosen === null) {
       this.deps.orchestrator.log('warn', 'whatsapp', 'Could not read your poll answer — reply yes / no instead.');
+      return;
+    }
+    if (poll.noticeId === TEST_POLL) {
+      if (chosen.length) {
+        await this.sendSafe(
+          chosen[0] === POLL.testYes
+            ? `${P} ✅ The buttons work. When I need your OK, tap *Yes, this once*, *Finish the whole job*, *Always allow* or *No* — or just reply yes / no.`
+            : `${P} No problem — reply *yes* or *no* to my questions instead, or react 👍 / 👎.`
+        );
+      }
       return;
     }
     const words = chosen.length ? POLL_WORDS[chosen[0]] : null;
@@ -316,7 +347,8 @@ export class SelfChatDesk {
 
   // ------------------------------------------------------------------ incoming: the Owner's self-chat
 
-  public async handleIncoming(msg: IncomingNormalizedMessage): Promise<void> {
+  public async handleIncoming(msg: IncomingNormalizedMessage, opts: { desk?: boolean } = {}): Promise<void> {
+    if (opts.desk) return this.handleDesk(msg);
     const text = msg.body.trim();
     if (!text) return;
 
@@ -376,6 +408,52 @@ export class SelfChatDesk {
       }
     }
     // Anything else is the Owner's own note — never read, never stored.
+  }
+
+  /**
+   * The Bond Desk group: everything the Owner sends there is for the agent — no prefix. A leading
+   * `#` or `@bond` (old habit) is dropped. Answers to numbered questions work as in the self-chat.
+   */
+  private async handleDesk(msg: IncomingNormalizedMessage): Promise<void> {
+    const text = msg.body.trim().replace(/^(?:@bond\b|#(?!\d))[\s:,]*/i, '').trim();
+    if (!text && !msg.attachment) return;
+    this.lastWhatsAppActivityMs = Date.now();
+
+    if (!msg.quotedWaMessageId && (SHORT_ANSWER.test(text) || /^edit\b/i.test(text))) {
+      const open = this.recentOpenNotices(2 * 60 * 60_000);
+      if (open.length === 1) return this.act(open[0], text, msg);
+      if (open.length > 1) {
+        await this.reply(msg, `${open.length} things are waiting — which one? Reply with its number, e.g. *${open[0].id} ${text.toLowerCase()}*, or swipe-reply to it.\n${open.map((n) => `• #${n.id} ${this.oneLine(n)}`).join('\n')}`);
+        return;
+      }
+    }
+
+    const code = /^#?(\d{1,6})(?:\s+([\s\S]*))?$/.exec(text);
+    if (code && (!code[2] || ACTION_START.test(code[2].trim()))) {
+      const notice = this.deps.db.getSelfChatNotice(Number(code[1]));
+      if (notice?.waMessageId) return this.act(notice, (code[2] ?? '').trim(), msg);
+    }
+
+    if (msg.quotedWaMessageId) {
+      const notices = this.deps.db.listSelfChatNoticesByWaId(msg.quotedWaMessageId);
+      if (notices.length === 1) return this.act(notices[0], text, msg);
+      if (notices.length > 1) {
+        await this.reply(msg, `Which one? Reply with its number, e.g. *${notices[0].id} ok*.`);
+        return;
+      }
+    }
+
+    await this.queueAsk(text, msg);
+  }
+
+  /** True when the Owner talks to the agent in a Bond Desk group (no prefix needed). */
+  private deskOn(): boolean {
+    return Boolean(this.deps.transport.getOwnerDeskJid?.());
+  }
+
+  /** How a quick command is written for the Owner: `*stop*` in the Desk, `*#stop*` in the self-chat. */
+  private cmd(word: string): string {
+    return `*${this.deskOn() ? '' : '#'}${word}*`;
   }
 
   private pendingAsks: Array<{ question: string; msg: IncomingNormalizedMessage }> = [];
@@ -688,7 +766,7 @@ export class SelfChatDesk {
     if (/^(stop|pause)[.!]*$/i.test(t)) {
       rt.setMasterPaused(true);
       o.log('warn', 'control', 'You paused the agent from WhatsApp.');
-      await this.reply(msg, '⏸️ Stopped. I won’t reply anywhere or do anything on my own until you send *#resume*.');
+      await this.reply(msg, `⏸️ Stopped. I won’t reply anywhere or do anything on my own until you send ${this.cmd('resume')}.`);
       return true;
     }
     if (/^(resume|start|unpause|go on)[.!]*$/i.test(t)) {
@@ -709,7 +787,7 @@ export class SelfChatDesk {
           ? `*I’m keeping an eye on ${list.length}:*\n${list
               .slice(0, 15)
               .map((f) => `• #${f.id} ${new Date(f.atIso).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' })} — ${f.about}`)
-              .join('\n')}\n\nSend *#forget 3* to drop one.`
+              .join('\n')}\n\nSend ${this.cmd('forget 3')} to drop one.`
           : 'Nothing on my list right now. Tell me “remind me…” anytime.'
       );
       return true;
@@ -728,7 +806,7 @@ export class SelfChatDesk {
     }
     if (/^(mute|quiet|shh+)[.!]*$/i.test(t)) {
       writeProactiveSettings(db, { enabled: false });
-      await this.reply(msg, '🔕 I won’t message you on my own (briefs, inbox, money, reminders) until you send *#unmute*. Questions that need you still come through.');
+      await this.reply(msg, `🔕 I won’t message you on my own (briefs, inbox, money, reminders) until you send ${this.cmd('unmute')}. Questions that need you still come through.`);
       return true;
     }
     if (/^(unmute|loud|wake up)[.!]*$/i.test(t)) {
@@ -743,7 +821,7 @@ export class SelfChatDesk {
     }
     if (/^trusted\??$/i.test(t)) {
       const people = listTrusted(db);
-      await this.reply(msg, people.length ? `Trusted: ${people.map((p) => p.name).join(', ')}` : 'Nobody is on the trusted list. Add someone with *#trust Name*.');
+      await this.reply(msg, people.length ? `Trusted: ${people.map((p) => p.name).join(', ')}` : `Nobody is on the trusted list. Add someone with ${this.cmd('trust Name')}.`);
       return true;
     }
     return false;
@@ -757,11 +835,11 @@ export class SelfChatDesk {
     const limited = rt.getRateLimitedUntilIso();
     const ps = readProactiveSettings(db);
     return [
-      rt.isMasterPaused() ? '⏸️ *Stopped* — send *#resume*' : '✅ *Working*',
+      rt.isMasterPaused() ? `⏸️ *Stopped* — send ${this.cmd('resume')}` : '✅ *Working*',
       `Watching ${groups.length} group${groups.length === 1 ? '' : 's'}${groups.length ? `: ${groups.map((g) => g.subject).join(', ')}` : ''}`,
       `${waiting} thing${waiting === 1 ? '' : 's'} waiting for you · ${listFollowUps(db).length} reminders`,
       limited ? `Out of Claude until ${new Date(limited).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' })}` : '',
-      ps.enabled ? `🔔 Keeping you posted (quiet ${ps.quietStart}:00–${ps.quietEnd}:00)` : '🔕 Muted — send *#unmute*',
+      ps.enabled ? `🔔 Keeping you posted (quiet ${ps.quietStart}:00–${ps.quietEnd}:00)` : `🔕 Muted — send ${this.cmd('unmute')}`,
     ]
       .filter(Boolean)
       .join('\n');
@@ -769,14 +847,17 @@ export class SelfChatDesk {
 
   private helpText(): string {
     const pending = this.deps.db.listOpenSelfChatNotices().filter((n) => this.isPending(n.kind, n.refId));
+    const desk = this.deskOn();
     return [
       `${P} *Agent Bond on WhatsApp*`,
-      '• *#* + your question — I answer here (e.g. _# unpaid invoices this week?_)',
+      desk
+        ? '• Just type — everything you send here comes to me (e.g. _unpaid invoices this week?_). Files and photos too.'
+        : '• *#* + your question — I answer here (e.g. _# unpaid invoices this week?_)',
       '• Swipe-reply to my answer to ask a follow-up',
-      '• *# @group* + what to say — I draft it for your OK',
+      desk ? '• *@group* + what to say — I draft it for your OK' : '• *# @group* + what to say — I draft it for your OK',
       '• Reply *ok / no / edit …* or *yes / always / no* to my numbered messages',
-      '• *#brief* your brief now · *#reminders* what I’m watching · *#status*',
-      '• *#trust Sai* lets a teammate get look-ups/drafts without you · *#mute* / *#unmute* · *#stop* / *#resume*',
+      `• ${this.cmd('brief')} your brief now · ${this.cmd('reminders')} what I’m watching · ${this.cmd('status')}`,
+      `• ${this.cmd('trust Sai')} lets a teammate get look-ups/drafts without you · ${this.cmd('mute')} / ${this.cmd('unmute')} · ${this.cmd('stop')} / ${this.cmd('resume')}`,
       pending.length ? `\nWaiting for you: ${pending.map((n) => `#${n.id}`).join(', ')}` : '\nNothing is waiting for you.',
     ].join('\n');
   }
