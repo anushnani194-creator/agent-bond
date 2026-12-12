@@ -348,6 +348,7 @@ export class SelfChatDesk {
   // ------------------------------------------------------------------ incoming: the Owner's self-chat
 
   public async handleIncoming(msg: IncomingNormalizedMessage, opts: { desk?: boolean } = {}): Promise<void> {
+    if (this.alreadyHandled(msg.waMessageId)) return;
     if (opts.desk) return this.handleDesk(msg);
     const text = msg.body.trim();
     if (!text) return;
@@ -472,24 +473,125 @@ export class SelfChatDesk {
       const notice = this.deps.db.getSelfChatNotice(Number(code[1]));
       if (notice?.waMessageId) return this.act(notice, code[2].trim(), msg);
     }
+    const isCommand = COMMAND_RE.test(question);
+    if (!isCommand) {
+      this.saveAsk(question, msg);
+      // Still answering an earlier question: say so, instead of looking ignored.
+      if (this.asksInChain > 0 && !this.toldBusy) {
+        this.toldBusy = true;
+        void this.reply(msg, 'Got it — I’ll answer this right after the one I’m working on.');
+      }
+    }
     const windowMs = this.deps.mergeWindowMs ?? (this.deps.batchWindowMs === 0 ? 0 : 2500);
-    if (windowMs <= 0 || msg.attachment || COMMAND_RE.test(question)) return this.chain(() => this.ask(question, msg));
+    if (windowMs <= 0 || msg.attachment || isCommand) return this.chain(() => this.ask(question, msg), [msg.waMessageId]);
     this.pendingAsks.push({ question, msg });
     if (!this.pendingFlush) {
       this.pendingFlush = new Promise<void>((r) => setTimeout(r, windowMs)).then(() => {
         const batch = this.pendingAsks.splice(0);
         this.pendingFlush = null;
         const texts = [...new Set(batch.map((b) => b.question.trim()).filter(Boolean))];
-        return this.chain(() => this.ask(texts.join('\n'), batch[batch.length - 1].msg));
+        return this.chain(
+          () => this.ask(texts.join('\n'), batch[batch.length - 1].msg),
+          batch.map((b) => b.msg.waMessageId)
+        );
       });
     }
     return this.pendingFlush;
   }
 
-  private chain(fn: () => Promise<void>): Promise<void> {
-    const p = this.askChain.then(fn, fn);
+  private asksInChain = 0;
+  private toldBusy = false;
+
+  /** Runs questions one after another; `ids` are the WhatsApp messages it answers (forgotten once answered). */
+  private chain(fn: () => Promise<void>, ids: string[] = []): Promise<void> {
+    this.asksInChain++;
+    const run = () => fn().finally(() => this.forgetAsks(ids));
+    const p = this.askChain.then(run, run).finally(() => {
+      if (--this.asksInChain === 0) this.toldBusy = false;
+    });
     this.askChain = p.catch(() => {});
     return p;
+  }
+
+  // ------------------------------------------------------------------ questions survive a restart
+
+  private static readonly ASKS_SETTING = 'owner_pending_asks';
+  private static readonly HANDLED_SETTING = 'owner_handled_ids';
+
+  private savedAsks(): Array<{ id: string; question: string; atMs: number; file: boolean }> {
+    try {
+      const v = JSON.parse(this.deps.db.getSetting(SelfChatDesk.ASKS_SETTING) ?? '[]') as unknown;
+      return Array.isArray(v) ? (v as Array<{ id: string; question: string; atMs: number; file: boolean }>) : [];
+    } catch {
+      return [];
+    }
+  }
+
+  private saveAsk(question: string, msg: IncomingNormalizedMessage): void {
+    const asks = this.savedAsks().filter((a) => a.id !== msg.waMessageId);
+    asks.push({ id: msg.waMessageId, question, atMs: msg.timestampMs || Date.now(), file: Boolean(msg.attachment) });
+    this.deps.db.setSetting(SelfChatDesk.ASKS_SETTING, JSON.stringify(asks.slice(-20)));
+  }
+
+  private forgetAsks(ids: string[]): void {
+    if (ids.length === 0) return;
+    const left = this.savedAsks().filter((a) => !ids.includes(a.id));
+    this.deps.db.setSetting(SelfChatDesk.ASKS_SETTING, JSON.stringify(left));
+  }
+
+  /** WhatsApp can hand a message over again after a restart; each one is acted on once. */
+  private alreadyHandled(id: string): boolean {
+    let ids: string[] = [];
+    try {
+      ids = JSON.parse(this.deps.db.getSetting(SelfChatDesk.HANDLED_SETTING) ?? '[]') as string[];
+    } catch {
+      ids = [];
+    }
+    if (ids.includes(id)) return true;
+    ids.push(id);
+    this.deps.db.setSetting(SelfChatDesk.HANDLED_SETTING, JSON.stringify(ids.slice(-200)));
+    return false;
+  }
+
+  /**
+   * After a restart: questions that were never answered are answered now (up to 2 hours old);
+   * older ones, and ones with a file (the file isn't kept), get a note asking to send them again.
+   */
+  public async recoverPendingAsks(now = Date.now()): Promise<number> {
+    const asks = this.savedAsks();
+    if (asks.length === 0) return 0;
+    let answered = 0;
+    const runs: Array<Promise<void>> = [];
+    for (const a of asks) {
+      const short = clip(a.question || 'your file', 80);
+      const mins = Math.round((now - a.atMs) / 60_000);
+      if (now - a.atMs > 2 * 60 * 60_000) {
+        this.forgetAsks([a.id]);
+        await this.sendSafe(`${P} I restarted before I answered “${short}” (${mins >= 90 ? `${Math.round(mins / 60)} hours` : `${mins} min`} ago). Send it again if you still need it.`);
+        continue;
+      }
+      if (a.file) {
+        this.forgetAsks([a.id]);
+        await this.sendSafe(`${P} I restarted before I looked at the file you sent with “${short}”. Please send it again.`);
+        continue;
+      }
+      await this.sendSafe(`${P} I restarted before I answered “${short}” — answering it now.`);
+      const msg: IncomingNormalizedMessage = {
+        waMessageId: a.id,
+        remoteJid: this.deps.transport.getOwnerDeskJid?.() ?? this.deps.transport.getOwnJid() ?? '',
+        senderJid: this.deps.transport.getOwnJid() ?? '',
+        senderName: 'Owner',
+        fromMe: true,
+        mediaType: 'text',
+        body: a.question,
+        quotedWaMessageId: null,
+        timestampMs: a.atMs,
+      };
+      runs.push(this.chain(() => this.ask(a.question, msg), [a.id]));
+      answered++;
+    }
+    await Promise.all(runs);
+    return answered;
   }
 
   /** Open questions to the Owner (newest first) whose item is still waiting. */

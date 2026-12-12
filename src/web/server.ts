@@ -193,6 +193,7 @@ export class ControlCenterServer {
       'permission_updated',
       'preview_created',
       'owner_chat',
+      'missed_changed',
     ];
     for (const ev of events) {
       deps.orchestrator.on(ev, () => broadcast(ev));
@@ -579,6 +580,7 @@ export class ControlCenterServer {
             .listApprovals('pending', 200)
             .filter((a) => !a.reasonsJson.includes(OWNER_PREVIEW_REASON)).length,
           pendingPermissions: this.deps.db.listPermissionRequests('pending', 200).length,
+          missedMessages: this.deps.db.countTasksNeedingOwner(),
         },
       });
       return;
@@ -1259,6 +1261,39 @@ export class ControlCenterServer {
     }
 
     // -------- Permission requests: tool calls the agent's CLI refused, waiting for the Owner --------
+    // Messages Bond couldn't answer (kept failing, or came in while it was offline too long).
+    if (method === 'GET' && url.pathname === '/api/missed') {
+      const db = this.deps.db;
+      const items = db.listTasksNeedingOwner(50).map((t) => {
+        const ids = t.job?.messageIds ?? [t.messageId];
+        const messages = ids.map((id) => db.getMessageById(id)).filter((m) => m !== null);
+        const last = messages[messages.length - 1];
+        return {
+          taskId: t.id,
+          groupJid: t.groupJid,
+          groupSubject: db.getSyncedGroup(t.groupJid)?.subject ?? t.groupJid,
+          senderName: last?.senderName ?? 'Someone',
+          text: messages.map((m) => m.transcript || m.body || `(${m.mediaType})`).join('\n'),
+          sentAtMs: last?.timestampMs ?? null,
+          reason: t.errorMessage ?? '',
+        };
+      });
+      sendJson(res, 200, { items });
+      return;
+    }
+
+    const missedAction = /^\/api\/missed\/(\d+)\/(answer|dismiss)$/.exec(url.pathname);
+    if (method === 'POST' && missedAction) {
+      const id = Number(missedAction[1]);
+      const ok = missedAction[2] === 'answer' ? this.deps.orchestrator.answerMissed(id) : this.deps.orchestrator.dismissMissed(id);
+      if (!ok) {
+        sendJson(res, 404, { error: 'That message is no longer waiting.' });
+        return;
+      }
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     if (method === 'GET' && url.pathname === '/api/permission-requests') {
       sendJson(res, 200, {
         requests: this.deps.db.listPermissionRequests('pending', 100).map((p) => this.describePermission(p)),

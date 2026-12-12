@@ -51,7 +51,19 @@ export interface StatusPayload {
     totalContacts: number;
     pendingApprovals: number;
     pendingPermissions: number;
+    missedMessages?: number;
   };
+}
+
+/** A message Bond couldn't answer: it kept failing, or it came in while Bond was offline too long. */
+export interface MissedMessageView {
+  taskId: number;
+  groupJid: string;
+  groupSubject: string;
+  senderName: string;
+  text: string;
+  sentAtMs: number | null;
+  reason: string;
 }
 
 export interface SyncedGroup {

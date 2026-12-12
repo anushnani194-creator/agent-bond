@@ -35,6 +35,8 @@ export function runCli(
     let err = '';
     const timer = setTimeout(() => {
       child.kill('SIGTERM');
+      // A run that ignores SIGTERM would hold its chat's line forever.
+      setTimeout(() => child.exitCode === null && child.signalCode === null && child.kill('SIGKILL'), 5000).unref();
       reject(new Error(`${opts.label} timed out after ${Math.round(opts.timeoutMs / 1000)}s`));
     }, opts.timeoutMs);
     child.stdout.on('data', (c) => (out += String(c)));

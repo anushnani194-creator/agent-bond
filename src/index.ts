@@ -208,8 +208,19 @@ async function main(): Promise<void> {
       });
   });
 
+  // Once WhatsApp is back after a restart, answer what was left unanswered (replies need the connection).
+  let recovered = false;
   gateway.on('connected', ({ ownJids }: { ownJids: string[] }) => {
     orchestrator.log('info', 'whatsapp', `Connected to WhatsApp (${ownJids[0] ?? 'linked'}).`);
+    if (!recovered) {
+      recovered = true;
+      try {
+        orchestrator.recoverUnfinishedTasks();
+      } catch (err) {
+        orchestrator.log('error', 'queue', `Picking up unanswered messages failed: ${String(err)}`);
+      }
+      void selfChat.recoverPendingAsks().catch((err) => orchestrator.log('error', 'whatsapp', `Picking up your questions failed: ${String(err)}`));
+    }
     // Full sync only when the directory is empty or older than 6h — never on every reconnect.
     void orchestrator
       .autoSyncDirectoryIfStale()
@@ -308,7 +319,7 @@ async function main(): Promise<void> {
     proactive.stop();
     keepAwake.stop();
     clearInterval(waWatch);
-    orchestrator.stopJournal();
+    orchestrator.shutdown();
     await gateway.stop();
     await webServer.stop();
     db.close();

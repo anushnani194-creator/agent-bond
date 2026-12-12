@@ -18,9 +18,20 @@ import type {
   ScheduledJobRecord,
   SyncedContactRecord,
   SyncedGroupRecord,
+  TaskJob,
   TaskRecord,
   TaskStatus,
 } from '../types.js';
+
+function parseTaskJob(raw: unknown): TaskJob | null {
+  if (typeof raw !== 'string' || !raw) return null;
+  try {
+    const job = JSON.parse(raw) as TaskJob;
+    return job && Array.isArray(job.messageIds) ? job : null;
+  } catch {
+    return null;
+  }
+}
 
 export function slugifyHandle(input: string, fallback = 'item'): string {
   const slug = input
@@ -326,7 +337,41 @@ export class BondDatabase {
       );
 
     `);
+    this.upgrade();
+  }
 
+  /**
+   * Changes to tables that already exist. Each step runs once, in order, and the database remembers
+   * how far it got (PRAGMA user_version). Only ever append new steps — never edit or reorder old ones.
+   */
+  private upgrade(): void {
+    const steps: Array<() => void> = [
+      // 1. Tasks remember how to run again after a restart.
+      () => {
+        this.addColumnIfMissing('tasks', 'lane', 'TEXT');
+        this.addColumnIfMissing('tasks', 'job_json', 'TEXT');
+        this.addColumnIfMissing('tasks', 'not_before_ms', 'INTEGER');
+        this.addColumnIfMissing('tasks', 'attempts', 'INTEGER NOT NULL DEFAULT 0');
+        this.addColumnIfMissing('tasks', 'needs_owner', 'INTEGER NOT NULL DEFAULT 0');
+        this.raw.exec('CREATE INDEX IF NOT EXISTS idx_tasks_status ON tasks(status)');
+      },
+    ];
+    const at = Number((this.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
+    for (let v = at; v < steps.length; v++) {
+      this.transaction(() => {
+        steps[v]();
+        this.raw.exec(`PRAGMA user_version = ${v + 1}`);
+      });
+    }
+  }
+
+  private addColumnIfMissing(table: string, column: string, type: string): void {
+    const cols = this.raw.prepare(`PRAGMA table_info(${table})`).all() as Array<{ name: string }>;
+    if (!cols.some((c) => c.name === column)) this.raw.exec(`ALTER TABLE ${table} ADD COLUMN ${column} ${type}`);
+  }
+
+  public schemaVersion(): number {
+    return Number((this.raw.prepare('PRAGMA user_version').get() as { user_version: number }).user_version);
   }
 
   // -------------------- Settings --------------------
@@ -604,13 +649,44 @@ export class BondDatabase {
     waMessageId: string;
     groupJid: string;
     status?: TaskStatus;
+    lane?: string;
+    job?: TaskJob;
+    notBeforeMs?: number | null;
   }): TaskRecord {
     const res = this.raw
       .prepare(
-        `INSERT INTO tasks (message_id, wa_message_id, group_jid, status) VALUES (?, ?, ?, ?)`
+        `INSERT INTO tasks (message_id, wa_message_id, group_jid, status, lane, job_json, not_before_ms) VALUES (?, ?, ?, ?, ?, ?, ?)`
       )
-      .run(input.messageId, input.waMessageId, input.groupJid, input.status ?? 'queued');
+      .run(
+        input.messageId,
+        input.waMessageId,
+        input.groupJid,
+        input.status ?? 'queued',
+        input.lane ?? input.groupJid,
+        input.job ? JSON.stringify(input.job) : null,
+        input.notBeforeMs ?? null
+      );
     return this.getTaskById(Number(res.lastInsertRowid))!;
+  }
+
+  /** Tasks that were waiting or running — after a restart these must be picked up again. */
+  public listUnfinishedTasks(): TaskRecord[] {
+    const rows = this.raw
+      .prepare("SELECT * FROM tasks WHERE status IN ('queued','processing') ORDER BY id ASC")
+      .all() as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  /** Messages Bond couldn't answer, for the Owner to decide (newest first). */
+  public listTasksNeedingOwner(limit = 50): TaskRecord[] {
+    const rows = this.raw
+      .prepare('SELECT * FROM tasks WHERE needs_owner = 1 ORDER BY id DESC LIMIT ?')
+      .all(limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapTask(r));
+  }
+
+  public countTasksNeedingOwner(): number {
+    return Number((this.raw.prepare('SELECT COUNT(*) AS n FROM tasks WHERE needs_owner = 1').get() as { n: number }).n);
   }
 
   public getTaskById(id: number): TaskRecord | null {
@@ -632,6 +708,10 @@ export class BondDatabase {
       errorMessage: string | null;
       startedAt: string | null;
       finishedAt: string | null;
+      job: TaskJob;
+      notBeforeMs: number | null;
+      attempts: number;
+      needsOwner: boolean;
     }>
   ): void {
     const fields: string[] = [];
@@ -672,6 +752,22 @@ export class BondDatabase {
       fields.push('finished_at = ?');
       vals.push(patch.finishedAt);
     }
+    if (patch.job !== undefined) {
+      fields.push('job_json = ?');
+      vals.push(JSON.stringify(patch.job));
+    }
+    if (patch.notBeforeMs !== undefined) {
+      fields.push('not_before_ms = ?');
+      vals.push(patch.notBeforeMs);
+    }
+    if (patch.attempts !== undefined) {
+      fields.push('attempts = ?');
+      vals.push(patch.attempts);
+    }
+    if (patch.needsOwner !== undefined) {
+      fields.push('needs_owner = ?');
+      vals.push(patch.needsOwner ? 1 : 0);
+    }
     if (fields.length === 0) return;
     vals.push(id);
     this.raw.prepare(`UPDATE tasks SET ${fields.join(', ')} WHERE id = ?`).run(...vals);
@@ -700,6 +796,11 @@ export class BondDatabase {
       startedAt: row['started_at'] != null ? String(row['started_at']) : null,
       finishedAt: row['finished_at'] != null ? String(row['finished_at']) : null,
       createdAt: String(row['created_at']),
+      lane: row['lane'] != null ? String(row['lane']) : null,
+      job: parseTaskJob(row['job_json']),
+      notBeforeMs: row['not_before_ms'] != null ? Number(row['not_before_ms']) : null,
+      attempts: Number(row['attempts'] ?? 0),
+      needsOwner: Number(row['needs_owner'] ?? 0) === 1,
     };
   }
 

@@ -171,6 +171,7 @@ export const App: React.FC = () => {
   const needsCount =
     (status?.counts.pendingApprovals ?? 0) +
     (status?.counts.pendingPermissions ?? 0) +
+    (status?.counts.missedMessages ?? 0) +
     (status?.whatsapp.status === 'qr_ready' || status?.whatsapp.status === 'logged_out' ? 1 : 0);
 
   useEffect(() => {
