@@ -143,6 +143,8 @@ export type MessageRoute =
   | { kind: 'owner_group_message' }
   /** Something the Owner typed in their own "Message yourself" chat. */
   | { kind: 'owner_self_chat' }
+  /** Something the Owner typed in their "Bond Desk" group (a group with only the Owner in it). */
+  | { kind: 'owner_desk' }
   | { kind: 'ignored'; reason: string };
 
 /** Every message the agent writes in the Owner's self-chat starts with this, so it never reads its own notices. */
@@ -181,6 +183,9 @@ export interface WhatsAppTransport {
   /** Reads a vote on one of our polls: the chosen option names (empty = vote removed), or null if it can't be read. */
   readPollVote?(poll: { id: string; secret: string; options: string[] }, vote: { encPayload: Uint8Array; encIv: Uint8Array }, voterJid: string): string[] | null;
   editSelfMessage?(waMessageId: string, text: string): Promise<boolean>;
+  /** The Bond Desk group: the Owner's private channel instead of the self-chat (null = self-chat). */
+  getOwnerDeskJid?(): string | null;
+  setOwnerDeskJid?(jid: string | null): void;
 }
 
 export function normalizeJid(jid: string | null | undefined): string {
@@ -254,6 +259,8 @@ export function classifyIncomingMessage(input: {
   activeGroupJids?: string[];
   ownJids: string[];
   sentMessageIds: ReadonlySet<string>;
+  /** The Owner's Bond Desk group. When set, the self-chat is a plain notepad. */
+  deskJid?: string | null;
 }): MessageRoute {
   const remote = normalizeJid(input.remoteJid);
   if (!remote || remote.endsWith('@broadcast') || remote.endsWith('@newsletter')) {
@@ -263,6 +270,14 @@ export function classifyIncomingMessage(input: {
   // Loop guard: never process a message sent by Agent Bond itself
   if (input.sentMessageIds.has(input.waMessageId)) {
     return { kind: 'ignored', reason: 'bot_self_echo' };
+  }
+
+  // 0. The Bond Desk: only the Owner's own messages count, and it is never a team group.
+  const desk = normalizeJid(input.deskJid);
+  if (desk && remote === desk) {
+    if (!input.fromMe) return { kind: 'ignored', reason: 'desk_other_member' };
+    if (input.body.trim().startsWith(SELF_CHAT_AGENT_PREFIX)) return { kind: 'ignored', reason: 'desk_agent_echo' };
+    return { kind: 'owner_desk' };
   }
 
   const allowedGroups = new Set<string>();
@@ -289,6 +304,7 @@ export function classifyIncomingMessage(input: {
   if (!isGroupJid(remote) && input.fromMe) {
     const own = new Set(input.ownJids.map(normalizeJid).filter(Boolean));
     if (own.has(remote)) {
+      if (desk) return { kind: 'ignored', reason: 'self_chat_notepad' };
       if (input.body.trim().startsWith(SELF_CHAT_AGENT_PREFIX)) return { kind: 'ignored', reason: 'self_chat_agent_echo' };
       return { kind: 'owner_self_chat' };
     }
@@ -395,6 +411,17 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
 
   public getActiveGroupJids(): string[] {
     return Array.from(this.activeGroupJids);
+  }
+
+  private ownerDeskJid: string | null = null;
+
+  public getOwnerDeskJid(): string | null {
+    return this.ownerDeskJid;
+  }
+
+  public setOwnerDeskJid(jid: string | null): void {
+    const norm = normalizeJid(jid);
+    this.ownerDeskJid = norm && isGroupJid(norm) ? norm : null;
   }
 
   public setActiveGroupJids(jids: string[]): void {
@@ -666,7 +693,8 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
           const id = rawMsg.key.id ?? '';
           if (!id || this.seenMessageIds.has(id)) continue;
           this.seenMessageIds.add(id);
-          if (!rawMsg.key.fromMe || !this.ownJids.includes(normalizeJid(rawMsg.key.remoteJid))) continue;
+          const chat = normalizeJid(rawMsg.key.remoteJid);
+          if (!rawMsg.key.fromMe || !(this.ownJids.includes(chat) || (this.ownerDeskJid !== null && chat === this.ownerDeskJid))) continue;
           if (content.pollUpdateMessage?.vote?.encPayload && content.pollUpdateMessage.vote.encIv) {
             this.emit('poll_vote', {
               pollId: content.pollUpdateMessage.pollCreationMessageKey?.id ?? '',
@@ -713,6 +741,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
           activeGroupJids: this.getActiveGroupJids(),
           ownJids: this.ownJids,
           sentMessageIds: this.sentMessageIds,
+          deskJid: this.ownerDeskJid,
         });
 
         if (route.kind === 'ignored') {
@@ -908,7 +937,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   }
 
   public async sendSelfDocument(filePath: string, caption?: string): Promise<string | null> {
-    const jid = this.selfJid();
+    const jid = this.ownerDeskJid ?? this.selfJid();
     if (!jid) throw new Error('WhatsApp is not linked yet.');
     return this.sendDocument(jid, filePath, caption);
   }
@@ -955,6 +984,18 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   }
 
   public async sendSelfMessage(text: string, options?: { quotedWaMessageId?: string }): Promise<string | null> {
+    if (this.ownerDeskJid) {
+      const desk = this.ownerDeskJid;
+      const quotedHere = options?.quotedWaMessageId && normalizeJid(this.rawMessageCache.get(options.quotedWaMessageId)?.key.remoteJid) === desk;
+      if (quotedHere) {
+        try {
+          return await this.sendTextMessage(desk, text, options);
+        } catch {
+          /* send without the quote */
+        }
+      }
+      return this.sendTextMessage(desk, text);
+    }
     const first = this.selfJid();
     if (!first) throw new Error('WhatsApp is not linked yet.');
     const quotedChat = options?.quotedWaMessageId
@@ -979,11 +1020,11 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   }
 
   public async sendSelfPoll(name: string, options: string[]): Promise<{ id: string; secret: string } | null> {
-    const first = this.selfChatJid || this.selfJid();
+    const first = this.ownerDeskJid || this.selfChatJid || this.selfJid();
     if (!this.sock || this.status !== 'connected' || !first) return null;
     const secret = randomBytes(32);
     let lastErr: unknown = null;
-    for (const jid of [...new Set([first, ...this.ownJids].filter(Boolean))]) {
+    for (const jid of this.ownerDeskJid ? [first] : [...new Set([first, ...this.ownJids].filter(Boolean))]) {
       try {
         const sent = await this.sock.sendMessage(jid, { poll: { name, values: options, selectableCount: 1, messageSecret: secret } });
         const id = sent?.key.id;
@@ -1019,7 +1060,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
 
   /** Edits a message the agent sent in the self-chat (WhatsApp allows this for about 15 minutes). */
   public async editSelfMessage(waMessageId: string, text: string): Promise<boolean> {
-    const jid = this.selfJid();
+    const jid = normalizeJid(this.rawMessageCache.get(waMessageId)?.key.remoteJid) || this.ownerDeskJid || this.selfJid();
     if (!this.sock || this.status !== 'connected' || !jid) return false;
     try {
       await this.sock.sendMessage(jid, { text, edit: { remoteJid: jid, fromMe: true, id: waMessageId } });

@@ -117,7 +117,7 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
     setBusy('wa');
     try {
       await apiFetch('/api/whatsapp/test-ask', { method: 'POST' });
-      onToast('Sent — check your WhatsApp “Message yourself” chat. Did your phone ping?');
+      onToast(`Sent — check ${data?.desk ? `your “${data.desk.subject}” group` : 'your WhatsApp “Message yourself” chat'}. Did your phone ping?`);
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not send');
     }
@@ -326,9 +326,20 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
                   <div className="flex-1">
                     <div className="text-sm font-medium">Ask me on WhatsApp when I'm away</div>
                     <div className="text-[12px] text-zinc-500">
-                      Replies and permissions that need you go to your “Message yourself” chat. Answer there with <b>ok</b> /{' '}
-                      <b>no</b>, or start a message with <b>#</b> to ask me something.
+                      {data.desk ? (
+                        <>
+                          Replies and permissions that need you go to your Bond Desk group <b>“{data.desk.subject}”</b>. Just type there —
+                          no # needed. Your “Message yourself” chat stays a private notepad I never read.
+                        </>
+                      ) : (
+                        <>
+                          Replies and permissions that need you go to your “Message yourself” chat. Answer there with <b>ok</b> /{' '}
+                          <b>no</b>, or start a message with <b>#</b> to ask me something. Prefer no #? Pick a Bond Desk group on the
+                          Groups page.
+                        </>
+                      )}
                     </div>
+                    {data.desk?.warning && <div className="mt-1 text-[12px] font-medium text-amber-700">⚠️ {data.desk.warning}</div>}
                   </div>
                   <Switch
                     label="Ask me on WhatsApp"

@@ -26,7 +26,7 @@ import { computeNextRunAt, type BondScheduler } from '../scheduler/scheduler.js'
 import type { BondDatabase, PermissionRequestRecord } from '../storage/db.js';
 import type { AppConfig, GroupTriggerMode, PreflightReport, ScheduleCadence, ScheduleDeliveryMode } from '../types.js';
 import type { WhatsAppTransport } from '../whatsapp/gateway.js';
-import type { SelfChatDesk } from '../whatsapp/selfChat.js';
+import { OWNER_DESK_SETTING, type SelfChatDesk } from '../whatsapp/selfChat.js';
 import type { ProactiveEngine } from '../agent/proactiveEngine.js';
 import type { KeepAwake } from '../system/keepAwake.js';
 import {
@@ -295,6 +295,20 @@ export class ControlCenterServer {
   }
 
   /** Permission request + human labels for the UI. */
+  /** The Bond Desk group, with a warning when someone else has joined it. */
+  private deskInfo(): { jid: string; subject: string; participantCount: number; warning: string | null } | null {
+    const jid = this.deps.transport.getOwnerDeskJid?.() ?? null;
+    if (!jid) return null;
+    const group = this.deps.db.getSyncedGroup(jid);
+    const count = group?.participantCount ?? 0;
+    return {
+      jid,
+      subject: group?.subject ?? 'Bond Desk',
+      participantCount: count,
+      warning: count > 1 ? `Someone else is in your Bond Desk (${count} members). I ignore their messages, but they can read my answers — remove them.` : null,
+    };
+  }
+
   private describePermission(p: PermissionRequestRecord) {
     const group = p.groupJid ? this.deps.db.getSyncedGroup(p.groupJid) : null;
     const message = p.messageId ? this.deps.db.getMessageById(p.messageId) : null;
@@ -724,7 +738,7 @@ export class ControlCenterServer {
       // `?synced=1` skips the live WhatsApp query (slow with hundreds of groups); the UI uses it on every refresh.
       const liveGroups =
         url.searchParams.get('synced') === '1' ? [] : await this.deps.transport.listGroups().catch(() => []);
-      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced });
+      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced, deskJid: this.deskInfo()?.jid ?? null });
       return;
     }
 
@@ -733,6 +747,10 @@ export class ControlCenterServer {
       const jid = String(body['jid'] ?? '').trim();
       if (!jid.endsWith('@g.us')) {
         sendJson(res, 400, { error: 'Valid group JID is required' });
+        return;
+      }
+      if (body['isActive'] === true && this.deps.transport.getOwnerDeskJid?.() === jid) {
+        sendJson(res, 409, { error: 'This group is your Bond Desk. Stop using it as the Desk first.' });
         return;
       }
       const updated = this.deps.db.updateGroupConfig(jid, {
@@ -924,6 +942,7 @@ export class ControlCenterServer {
         fallbackEnabled: rt.isFallbackEnabled(),
         rateLimitedUntil: rt.getRateLimitedUntilIso(),
         whatsappAsk: { enabled: rt.isWhatsAppAskEnabled(), graceMs: rt.getWhatsAppAskGraceMs(), available: Boolean(this.deps.selfChat) },
+        desk: this.deskInfo(),
         providers: {
           claude: {
             cli: preflight.claude,
@@ -983,6 +1002,39 @@ export class ControlCenterServer {
       disallowTool(this.deps.config.agentWorkspaceDir, tool);
       this.deps.orchestrator.log('info', 'permission', `${describeTool(tool)} will ask you again before use.`);
       sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // The Bond Desk: a WhatsApp group with only the Owner in it, used instead of the self-chat.
+    if (method === 'POST' && url.pathname === '/api/whatsapp/desk') {
+      const body = await readJsonBody(req);
+      const jid = typeof body['jid'] === 'string' ? body['jid'].trim() : '';
+      if (!this.deps.transport.setOwnerDeskJid) {
+        sendJson(res, 501, { error: 'This WhatsApp connection cannot use a Bond Desk.' });
+        return;
+      }
+      if (!jid) {
+        this.deps.db.setSetting(OWNER_DESK_SETTING, '');
+        this.deps.transport.setOwnerDeskJid(null);
+        this.deps.orchestrator.log('info', 'whatsapp', 'Bond Desk switched off — talk to the agent with # in your self-chat again.');
+        sendJson(res, 200, { ok: true, desk: null });
+        return;
+      }
+      const group = jid.endsWith('@g.us') ? this.deps.db.getSyncedGroup(jid) : null;
+      if (!group) {
+        sendJson(res, 404, { error: 'Group not found — tap Sync on the Groups page first.' });
+        return;
+      }
+      if (group.participantCount > 1) {
+        sendJson(res, 409, { error: `“${group.subject}” has ${group.participantCount} members. The Bond Desk must be a group with only you in it.` });
+        return;
+      }
+      if (group.isActive) this.deps.db.updateGroupConfig(jid, { isActive: false });
+      this.deps.orchestrator.refreshTransportActiveGroups();
+      this.deps.db.setSetting(OWNER_DESK_SETTING, jid);
+      this.deps.transport.setOwnerDeskJid(jid);
+      this.deps.orchestrator.log('info', 'whatsapp', `“${group.subject}” is now your Bond Desk — everything you send there goes to the agent.`);
+      sendJson(res, 200, { ok: true, desk: { jid, subject: group.subject } });
       return;
     }
 

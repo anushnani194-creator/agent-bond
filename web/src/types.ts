@@ -259,6 +259,8 @@ export interface AgentOverview {
   fallbackEnabled: boolean;
   rateLimitedUntil: string | null;
   whatsappAsk: { enabled: boolean; graceMs: number; available: boolean };
+  /** The Bond Desk group (null = the agent uses your "Message yourself" chat). */
+  desk: { jid: string; subject: string; participantCount: number; warning: string | null } | null;
   providers: Record<AgentProvider, ProviderInfo>;
   whatsapp: {
     enabled: boolean;

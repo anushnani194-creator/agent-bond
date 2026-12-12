@@ -6,6 +6,8 @@ import { Button, Switch, groupColor, initials, timeAgo, toMs } from '../ui';
 
 interface Props {
   groups: SyncedGroup[];
+  /** The Bond Desk group, if one is chosen. */
+  deskJid: string | null;
   status: StatusPayload | null;
   focusJid: string | null;
   onOpenChat: (jid: string) => void;
@@ -15,7 +17,7 @@ interface Props {
 
 type Show = 'active' | 'all';
 
-export const GroupsPage: React.FC<Props> = ({ groups, status, focusJid, onOpenChat, onToast, onChanged }) => {
+export const GroupsPage: React.FC<Props> = ({ groups, deskJid, status, focusJid, onOpenChat, onToast, onChanged }) => {
   const [q, setQ] = useState('');
   const [show, setShow] = useState<Show>(() => (groups.some((g) => g.isActive) ? 'active' : 'all'));
   const [open, setOpen] = useState<string | null>(focusJid);
@@ -32,10 +34,23 @@ export const GroupsPage: React.FC<Props> = ({ groups, status, focusJid, onOpenCh
   const list = useMemo(() => {
     const needle = q.trim().toLowerCase();
     return groups
-      .filter((g) => (needle ? true : show === 'all' || g.isActive || g.jid === focusJid))
+      .filter((g) => (needle ? true : show === 'all' || g.isActive || g.jid === focusJid || g.jid === deskJid))
       .filter((g) => !needle || g.subject.toLowerCase().includes(needle) || g.handle.toLowerCase().includes(needle))
-      .sort((a, b) => Number(b.isActive) - Number(a.isActive) || a.subject.localeCompare(b.subject));
-  }, [groups, q, show, focusJid]);
+      .sort(
+        (a, b) =>
+          Number(b.jid === deskJid) - Number(a.jid === deskJid) || Number(b.isActive) - Number(a.isActive) || a.subject.localeCompare(b.subject)
+      );
+  }, [groups, q, show, focusJid, deskJid]);
+
+  async function setDesk(g: SyncedGroup | null) {
+    try {
+      await apiFetch('/api/whatsapp/desk', { method: 'POST', body: { jid: g?.jid ?? null } });
+      onToast(g ? `“${g.subject}” is your Bond Desk — just type there, no # needed` : 'Bond Desk off — use # in your self-chat again');
+      onChanged();
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not change the Bond Desk');
+    }
+  }
 
   const activeCount = groups.filter((g) => g.isActive).length;
 
@@ -70,6 +85,12 @@ export const GroupsPage: React.FC<Props> = ({ groups, status, focusJid, onOpenCh
             <p className="m-0 mt-1 text-[15px] text-zinc-600">
               Switch a group on and Agent Bond starts reading it. {activeCount} of {groups.length} on.
             </p>
+            {!deskJid && (
+              <p className="m-0 mt-1 text-[13px] text-zinc-500">
+                Tip: make a WhatsApp group with only you in it (e.g. “Bond Desk”), refresh, and tap <b>Use as Bond Desk</b> — then you
+                can talk to Bond there without typing #.
+              </p>
+            )}
           </div>
           <Button onClick={() => void sync()} disabled={syncing || status?.whatsapp.status !== 'connected'}>
             <RefreshCw className={`h-4 w-4 ${syncing ? 'animate-spin' : ''}`} aria-hidden="true" />
@@ -122,7 +143,32 @@ export const GroupsPage: React.FC<Props> = ({ groups, status, focusJid, onOpenCh
           <ul className="m-0 flex list-none flex-col divide-y divide-stone-100 overflow-hidden rounded-2xl border border-stone-200 bg-white p-0">
             {list.slice(0, 200).map((g) => {
               const c = groupColor(g.jid);
-              const expanded = open === g.jid;
+              const isDesk = g.jid === deskJid;
+              const expanded = open === g.jid && !isDesk;
+              if (isDesk) {
+                return (
+                  <li key={g.jid} ref={g.jid === focusJid ? focusRef : undefined}>
+                    <div className="flex items-center gap-3 bg-teal-50/60 px-4 py-3">
+                      <div
+                        aria-hidden="true"
+                        className="flex h-10 w-10 flex-none items-center justify-center rounded-full bg-teal-700 text-[13px] font-semibold text-white"
+                      >
+                        {initials(g.subject)}
+                      </div>
+                      <span className="min-w-0 flex-1">
+                        <span className="block truncate text-[15px] font-semibold">{g.subject}</span>
+                        <span className="block truncate text-[13px] text-teal-800">
+                          Your Bond Desk · everything you send here goes to Bond
+                          {g.participantCount > 1 && ` · ⚠️ ${g.participantCount} members — remove the others`}
+                        </span>
+                      </span>
+                      <Button variant="ghost" onClick={() => void setDesk(null)}>
+                        Stop using
+                      </Button>
+                    </div>
+                  </li>
+                );
+              }
               return (
                 <li key={g.jid} ref={g.jid === focusJid ? focusRef : undefined}>
                   <div className="flex items-center gap-3 px-4 py-3">
@@ -151,6 +197,11 @@ export const GroupsPage: React.FC<Props> = ({ groups, status, focusJid, onOpenCh
                         <ChevronDown className={`h-4 w-4 flex-none text-zinc-400 transition ${expanded ? 'rotate-180' : ''}`} aria-hidden="true" />
                       )}
                     </button>
+                    {!g.isActive && g.participantCount <= 1 && (
+                      <Button variant="ghost" onClick={() => void setDesk(g)}>
+                        Use as Bond Desk
+                      </Button>
+                    )}
                     <Switch
                       label={`Agent in ${g.subject}`}
                       checked={g.isActive}
