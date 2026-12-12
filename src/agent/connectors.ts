@@ -1,3 +1,4 @@
+import { spawn } from 'node:child_process';
 import { runCli } from './claudeRunner.js';
 
 export interface ConnectorInfo {
@@ -43,4 +44,49 @@ export async function listClaudeConnectors(bin: string, workspaceDir: string): P
   const { stdout, stderr, code } = await runCli(bin, ['mcp', 'list'], '', { cwd: workspaceDir, timeoutMs: 60_000, label: 'claude mcp list' });
   if (code !== 0 && !stdout.trim()) throw new Error(stderr.trim() || `claude mcp list exited with ${code}`);
   return parseMcpList(stdout);
+}
+
+/**
+ * The exact tool names the agent would get, read from the CLI's start-up ("init") message.
+ * The CLI is stopped right after it — before any model call — so the scan costs nothing.
+ */
+export function scanClaudeTools(bin: string, workspaceDir: string, settingsFile: string, timeoutMs = 60_000): Promise<string[]> {
+  return new Promise((resolve, reject) => {
+    const child = spawn(
+      bin,
+      ['-p', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'dontAsk', '--settings', settingsFile, '--model', 'haiku'],
+      { cwd: workspaceDir, windowsHide: true, env: process.env }
+    );
+    let buf = '';
+    let done = false;
+    const finish = (err: Error | null, tools: string[] = []) => {
+      if (done) return;
+      done = true;
+      clearTimeout(timer);
+      child.kill('SIGTERM');
+      if (err) reject(err);
+      else resolve(tools);
+    };
+    const timer = setTimeout(() => finish(new Error('Tool scan timed out')), timeoutMs);
+    child.stdout.on('data', (chunk) => {
+      buf += String(chunk);
+      let nl: number;
+      while ((nl = buf.indexOf('\n')) >= 0) {
+        const line = buf.slice(0, nl);
+        buf = buf.slice(nl + 1);
+        try {
+          const msg = JSON.parse(line) as { type?: string; subtype?: string; tools?: unknown };
+          if (msg.type === 'system' && msg.subtype === 'init' && Array.isArray(msg.tools)) {
+            finish(null, msg.tools.filter((t): t is string => typeof t === 'string'));
+            return;
+          }
+        } catch {
+          /* not JSON yet */
+        }
+      }
+    });
+    child.on('error', (e) => finish(e));
+    child.on('close', () => finish(new Error('The CLI stopped before listing its tools')));
+    child.stdin.end('ok');
+  });
 }

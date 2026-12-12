@@ -253,7 +253,7 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
     scripted.push({
       should_reply: false, group_reply: null, internal_notes: '', requires_approval: false, approval_reason: null,
       skill_used: null, confidence: 0.5, warnings: [], extracted_document: null, planned_actions: [],
-      meta: { provider: 'claude', sessionId: 'sess-9', permissionRequests: [{ tool: 'mcp__claude_ai_Gmail__search_threads', input: { query: 'Acme' } }] },
+      meta: { provider: 'claude', sessionId: 'sess-9', permissionRequests: [{ tool: 'Write', input: { query: 'Acme' } }] },
     });
     const ask = (await (await fetch(`${base}/api/command`, { method: 'POST', headers, body: JSON.stringify({ text: 'Did Acme email us?' }) })).json()) as {
       action: string;
@@ -263,7 +263,7 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
     const pending = (await (await fetch(`${base}/api/permission-requests`, { headers })).json()) as {
       requests: Array<{ id: number; tools: Array<{ label: string }> }>;
     };
-    expect(pending.requests[0].tools[0].label).toBe('Gmail · search threads');
+    expect(pending.requests[0].tools[0].label).toBe('Create files');
     expect(((await (await fetch(`${base}/api/status`, { headers })).json()) as { counts: { pendingPermissions: number } }).counts.pendingPermissions).toBe(1);
     const resolveRes = await fetch(`${base}/api/permission-requests/${ask.permissionRequestId}/resolve`, {
       method: 'POST',
@@ -279,10 +279,10 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
     });
     expect(again.status).toBe(409);
     const afterAllow = (await (await fetch(`${base}/api/agent`, { headers })).json()) as { allowedTools: Array<{ id: string }> };
-    expect(afterAllow.allowedTools.map((t) => t.id)).toContain('mcp__claude_ai_Gmail__search_threads');
-    await fetch(`${base}/api/agent/disallow`, { method: 'POST', headers, body: JSON.stringify({ tool: 'mcp__claude_ai_Gmail__search_threads' }) });
+    expect(afterAllow.allowedTools.map((t) => t.id)).toContain('Write');
+    await fetch(`${base}/api/agent/disallow`, { method: 'POST', headers, body: JSON.stringify({ tool: 'Write' }) });
     const afterRemove = (await (await fetch(`${base}/api/agent`, { headers })).json()) as { allowedTools: Array<{ id: string }> };
-    expect(afterRemove.allowedTools.map((t) => t.id)).not.toContain('mcp__claude_ai_Gmail__search_threads');
+    expect(afterRemove.allowedTools.map((t) => t.id)).not.toContain('Write');
 
     // 8. Schedules CRUD + Run Now
     const jobAdd = await fetch(`${base}/api/schedules`, {

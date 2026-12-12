@@ -1,6 +1,8 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Brain, ExternalLink, FileText, Loader2, Plug, RefreshCw, ShieldCheck, Smartphone, Sparkles, X } from 'lucide-react';
+import { Brain, ExternalLink, FileText, Loader2, Plug, RefreshCw, Send, ShieldCheck, Smartphone, Sparkles, X } from 'lucide-react';
 import { apiFetch } from '../api';
+import { MemoryCard } from '../MemoryCard';
+import { ProactiveCard } from '../ProactiveCard';
 import type { ActivityLog, AgentOverview, AgentProvider, ConnectorsPayload, ToolCheck } from '../types';
 import { Button, Card, Dot, Switch, formatTime, timeAgo, toMs } from '../ui';
 
@@ -44,7 +46,13 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
       setConnectors(c);
       return c;
     } catch (err) {
-      setConnectors({ checking: false, checkedAt: null, items: [], error: err instanceof Error ? err.message : 'Failed' });
+      setConnectors({
+        checking: false,
+        checkedAt: null,
+        items: [],
+        error: err instanceof Error ? err.message : 'Failed',
+        policy: { businessAccount: null, privateReads: true, workbench: true },
+      });
       return null;
     }
   }, []);
@@ -105,6 +113,17 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
     onChanged();
   }
 
+  async function sendTest() {
+    setBusy('wa');
+    try {
+      await apiFetch('/api/whatsapp/test-ask', { method: 'POST' });
+      onToast('Sent — check your WhatsApp “Message yourself” chat. Did your phone ping?');
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Could not send');
+    }
+    setBusy(null);
+  }
+
   async function saveInstructions() {
     if (instructions === null) return;
     setBusy('instr');
@@ -114,6 +133,36 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
       onToast('Instructions saved — used from the next message');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Save failed');
+    }
+    setBusy(null);
+  }
+
+  async function setConnector(c: ConnectorsPayload['items'][number], enabled: boolean) {
+    setBusy(`conn:${c.toolPrefix}`);
+    try {
+      setConnectors(await apiFetch<ConnectorsPayload>('/api/agent/connectors/policy', { method: 'POST', body: { toolPrefix: c.toolPrefix, enabled } }));
+      onToast(enabled ? `${c.label} is on for the agent` : `${c.label} is off — the agent can't see it`);
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed');
+    }
+    setBusy(null);
+  }
+
+  async function setPolicy(patch: { privateReads?: boolean; workbench?: boolean }) {
+    setBusy('policy');
+    try {
+      setConnectors(await apiFetch<ConnectorsPayload>('/api/agent/policy', { method: 'POST', body: patch }));
+      onToast(
+        patch.workbench !== undefined
+          ? patch.workbench
+            ? 'The agent can use this computer in your private chats'
+            : 'The agent no longer runs programs'
+          : patch.privateReads
+            ? 'Look-ups, drafts and edits no longer ask in your private chats'
+            : 'The agent asks before every connector action'
+      );
+    } catch (err) {
+      onToast(err instanceof Error ? err.message : 'Failed');
     }
     setBusy(null);
   }
@@ -271,7 +320,59 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
                 </p>
               </div>
             )}
-            <div className="mt-auto">
+            {data.whatsappAsk.available && (
+              <div className="flex flex-col gap-2.5 border-t border-stone-100 pt-3">
+                <div className="flex items-start gap-3">
+                  <div className="flex-1">
+                    <div className="text-sm font-medium">Ask me on WhatsApp when I'm away</div>
+                    <div className="text-[12px] text-zinc-500">
+                      Replies and permissions that need you go to your “Message yourself” chat. Answer there with <b>ok</b> /{' '}
+                      <b>no</b>, or start a message with <b>#</b> to ask me something.
+                    </div>
+                  </div>
+                  <Switch
+                    label="Ask me on WhatsApp"
+                    checked={data.whatsappAsk.enabled}
+                    disabled={busy === 'brain'}
+                    onChange={(v) =>
+                      void saveSettings({ whatsappAskEnabled: v }, v ? 'You will be asked on WhatsApp when away' : 'WhatsApp asks off')
+                    }
+                  />
+                </div>
+                {data.whatsappAsk.enabled && (
+                  <div className="flex flex-wrap items-center gap-2 text-[13px]">
+                    <label htmlFor="wa-grace" className="text-zinc-600">
+                      Wait before asking
+                    </label>
+                    <select
+                      id="wa-grace"
+                      value={data.whatsappAsk.graceMs}
+                      disabled={busy === 'brain'}
+                      onChange={(e) => void saveSettings({ whatsappAskGraceMs: Number(e.target.value) }, 'Saved')}
+                      className="h-8 rounded-lg border border-stone-300 bg-white px-2 text-[13px] outline-none focus:border-teal-700"
+                    >
+                      {[
+                        [0, 'No wait'],
+                        [60_000, '1 minute'],
+                        [5 * 60_000, '5 minutes'],
+                        [15 * 60_000, '15 minutes'],
+                      ].map(([ms, label]) => (
+                        <option key={ms} value={ms}>
+                          {label}
+                        </option>
+                      ))}
+                    </select>
+                    <span className="text-[12px] text-zinc-500">— handled in the app meanwhile means no WhatsApp message.</span>
+                  </div>
+                )}
+              </div>
+            )}
+            <div className="mt-auto flex flex-wrap gap-2">
+              {data.whatsappAsk.available && data.whatsappAsk.enabled && (
+                <Button disabled={busy === 'wa' || wa.status !== 'connected'} onClick={() => void sendTest()}>
+                  <Send className="h-4 w-4" aria-hidden="true" /> Send a test
+                </Button>
+              )}
               <Button disabled={busy === 'wa'} onClick={() => void whatsapp('relink')}>
                 <RefreshCw className="h-4 w-4" aria-hidden="true" /> Link a different phone
               </Button>
@@ -317,8 +418,12 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
             }
           >
             <p className="m-0 -mt-1 text-[13px] text-zinc-600">
-              Apps the agent can use (Gmail, Sheets, Calendar…). They come from your Claude account — connect a new one there and it
-              shows up here.
+              Apps from your Claude account. Switched off means the CLI hides it from the agent completely.
+              {connectors?.policy.businessAccount && (
+                <>
+                  {' '}The agent works for <b className="font-semibold text-zinc-800">{connectors.policy.businessAccount}</b>.
+                </>
+              )}
             </p>
             {connectors === null || (connectors.checking && connectors.items.length === 0) ? (
               <div className="flex items-center gap-2 text-[13px] text-zinc-500">
@@ -330,13 +435,42 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
               </div>
             ) : (
               <ul className="m-0 flex list-none flex-col divide-y divide-stone-100 p-0">
-                {connectors.items.map((c) => (
-                  <li key={c.name} className="flex items-center gap-2.5 py-2 text-sm">
-                    <Dot tone={c.status === 'connected' ? 'ok' : c.status === 'needs_auth' ? 'warn' : 'bad'} />
-                    <span className="flex-1 font-medium">{c.label}</span>
-                    <span className="text-[12px] text-zinc-500">
-                      {c.status === 'connected' ? (c.source === 'claude.ai' ? 'Claude account' : 'local') : c.status === 'needs_auth' ? 'sign-in needed' : 'not reachable'}
-                    </span>
+                {[...connectors.items]
+                  .sort((a, b) => Number(b.enabled) - Number(a.enabled) || Number(b.business) - Number(a.business) || a.label.localeCompare(b.label))
+                  .map((c) => (
+                  <li key={c.name} className={`flex items-start gap-3 py-2.5 text-sm ${c.enabled ? '' : 'opacity-60'}`}>
+                    <div className="min-w-0 flex-1">
+                      <div className="flex flex-wrap items-center gap-x-2 gap-y-1">
+                        <Dot tone={c.status === 'connected' ? 'ok' : c.status === 'needs_auth' ? 'warn' : 'bad'} />
+                        <span className="font-medium">{c.label.replace(/\s+[0-9a-f]{8}$/, '')}</span>
+                        {c.business ? (
+                          <span className="rounded-full bg-teal-50 px-2 py-0.5 text-[11px] font-semibold text-teal-800">Business</span>
+                        ) : c.account ? (
+                          <span className="rounded-full bg-stone-100 px-2 py-0.5 text-[11px] text-zinc-600">{c.account}</span>
+                        ) : null}
+                      </div>
+                      <div className="mt-0.5 text-[12px] text-zinc-500">
+                        {!c.enabled
+                          ? 'Off — the agent can’t see it'
+                          : c.status === 'needs_auth'
+                            ? 'Sign-in needed on claude.ai'
+                            : c.tools.autoInPrivate + c.tools.ask + c.tools.alwaysAsk === 0
+                              ? 'Tools load on first use'
+                              : [
+                                  c.tools.autoInPrivate ? `${c.tools.autoInPrivate} look-ups free in private` : null,
+                                  c.tools.ask ? `${c.tools.ask} ask first` : null,
+                                  c.tools.alwaysAsk ? `${c.tools.alwaysAsk} ask every time` : null,
+                                ]
+                                  .filter(Boolean)
+                                  .join(' · ')}
+                      </div>
+                    </div>
+                    <Switch
+                      label={`${c.label} for the agent`}
+                      checked={c.enabled}
+                      disabled={busy === `conn:${c.toolPrefix}`}
+                      onChange={(v) => void setConnector(c, v)}
+                    />
                   </li>
                 ))}
               </ul>
@@ -359,10 +493,41 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
 
           {/* ---- Permissions ---- */}
           <Card title={<CardTitle icon={<ShieldCheck className="h-4 w-4" aria-hidden="true" />}>Allowed without asking</CardTitle>}>
-            <p className="m-0 -mt-1 text-[13px] text-zinc-600">
-              Everything else — sending an email, editing a sheet, saving a file — the CLI blocks until you say yes in{' '}
-              <b>Needs me</b>. Choose “Always allow” there to add it here.
-            </p>
+            <ul className="m-0 -mt-1 flex list-none flex-col gap-2 p-0 text-[13px] text-zinc-700">
+              <li>
+                <b className="font-semibold">Looking things up, drafts and edits</b> — just done in your private chats (here,{' '}
+                <code>#</code> on WhatsApp, schedules). In groups everything asks you, so members can’t pull your inbox into the chat.
+              </li>
+              <li className="text-rose-800">
+                <b className="font-semibold">Money, sending, sharing, deleting</b> — asked every single time. Stripe changes, sending
+                email, invites, sharing files, trash.
+              </li>
+            </ul>
+            <div className="flex items-center justify-between gap-3 rounded-xl bg-stone-50 px-3 py-2.5">
+              <span className="text-[13px] font-medium">Don’t ask for look-ups, drafts and edits in private chats</span>
+              <Switch
+                label="Don’t ask for look-ups, drafts and edits in private chats"
+                checked={connectors?.policy.privateReads ?? true}
+                disabled={busy === 'policy' || !connectors}
+                onChange={(v) => void setPolicy({ privateReads: v })}
+              />
+            </div>
+            <div className="flex items-start justify-between gap-3 rounded-xl bg-stone-50 px-3 py-2.5">
+              <span className="text-[13px]">
+                <span className="font-medium">Use this computer</span>
+                <span className="block text-[12px] text-zinc-600">
+                  In private chats it runs programs (Python, PDF and Office tools, ffmpeg) and makes files in its own folder.
+                  Sandboxed: it can’t change anything outside agent-workspace, and programs get no internet.
+                </span>
+              </span>
+              <Switch
+                label="Use this computer"
+                checked={connectors?.policy.workbench ?? true}
+                disabled={busy === 'policy' || !connectors}
+                onChange={(v) => void setPolicy({ workbench: v })}
+              />
+            </div>
+            <div className="text-[12px] font-semibold uppercase tracking-wide text-zinc-500">Always allowed everywhere</div>
             <div className="flex flex-wrap gap-1.5">
               {data.allowedTools.map((t) => (
                 <span key={t.id} title={t.id} className="inline-flex items-center gap-1 rounded-full border border-stone-200 bg-stone-50 py-1 pl-2.5 pr-1 text-[13px]">
@@ -382,6 +547,11 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
             </div>
           </Card>
         </div>
+
+        {/* ---- Memory ---- */}
+        <ProactiveCard onToast={onToast} />
+
+        <MemoryCard onToast={onToast} />
 
         {/* ---- Skills ---- */}
         <Card title={<CardTitle icon={<Sparkles className="h-4 w-4" aria-hidden="true" />}>Skills</CardTitle>}>

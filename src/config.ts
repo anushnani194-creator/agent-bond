@@ -98,9 +98,19 @@ export function ensureWorkspaceInitialized(config: AppConfig): void {
     path.join(config.dataDir, 'exports'),
     ws,
     path.join(ws, 'memory'),
+    path.join(ws, 'memory', 'journal'),
+    path.join(ws, 'work'),
+    path.join(ws, 'tools'),
     path.join(ws, '.claude'),
   ]) {
     fs.mkdirSync(dir, { recursive: true });
+  }
+
+  // `tools/history` — the agent's look-back tool over everything Agent Bond has seen and done.
+  const historyTool = path.join(ws, 'tools', 'history');
+  const historyScript = `#!/bin/sh\nexec "${process.execPath}" "${path.resolve(path.dirname(new URL(import.meta.url).pathname), '..', 'bin', 'bond-history.mjs')}" "$@"\n`;
+  if (!fs.existsSync(historyTool) || fs.readFileSync(historyTool, 'utf8') !== historyScript) {
+    fs.writeFileSync(historyTool, historyScript, { mode: 0o755 });
   }
 
   // One instructions file for both CLIs.

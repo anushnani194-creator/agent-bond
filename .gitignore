@@ -11,3 +11,8 @@ agent-workspace/.claude/settings.json
 agent-workspace/.claude/settings.local.json
 agent-workspace/.mcp.json
 agent-workspace/.history/
+agent-workspace/.claude/bond-policy.json
+agent-workspace/.venv/
+agent-workspace/work/
+agent-workspace/.claude/owner-settings.json
+agent-workspace/memory/journal/

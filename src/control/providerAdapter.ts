@@ -1,4 +1,4 @@
-import { isRateLimitError, type AgentBrain, type AgentResult, type AgentRunContext } from '../agent/brain.js';
+import { isRateLimitError, limitResetAt, type AgentBrain, type AgentResult, type AgentRunContext } from '../agent/brain.js';
 import type { AgentProvider, RuntimeControlPlane } from './runtimeState.js';
 
 /**
@@ -27,7 +27,7 @@ export class ProviderBrain implements AgentBrain {
       return await this.brains[primary].run(context);
     } catch (err) {
       if (!isRateLimitError(err)) throw err;
-      this.control.setRateLimitedFor(15 * 60 * 1000);
+      this.control.setRateLimitedFor(Math.max(60_000, limitResetAt(err) - Date.now()));
       if (!fallback) throw err;
       const reason = err instanceof Error ? err.message : String(err);
       this.onFallback?.({ from: primary, to: other, reason });

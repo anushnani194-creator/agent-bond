@@ -1,0 +1,2 @@
+#!/bin/sh
+exec "/home/anush/.local/share/mise/installs/node/24.24.0/bin/node" "/home/anush/Projects/agent-bond/bin/bond-history.mjs" "$@"

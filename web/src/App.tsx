@@ -63,7 +63,11 @@ function agentState(status: StatusPayload | null): { tone: string; label: string
 export const App: React.FC = () => {
   const [authed, setAuthed] = useState<boolean | null>(null);
   const [tokenInput, setTokenInput] = useState('');
-  const [loginError, setLoginError] = useState('');
+  const [loginError, setLoginError] = useState(() =>
+    new URLSearchParams(window.location.search).get('login') === 'expired'
+      ? 'That sign-in link was already used or expired. Run “bond open” again.'
+      : ''
+  );
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [groups, setGroups] = useState<SyncedGroup[]>([]);
@@ -185,6 +189,7 @@ export const App: React.FC = () => {
     try {
       await apiFetch('/api/login', { method: 'POST', body: { token: tokenInput.trim() } });
       setTokenInput('');
+      if (window.location.search) window.history.replaceState(null, '', `/${window.location.hash}`);
       await loadCore();
     } catch (err) {
       setLoginError(err instanceof Error ? err.message : 'Login failed');
@@ -224,6 +229,10 @@ export const App: React.FC = () => {
           <Button type="submit" variant="dark" className="h-11">
             Sign in
           </Button>
+          <p className="m-0 border-t border-stone-100 pt-3 text-[13px] leading-relaxed text-zinc-600">
+            Easier: on the computer running Agent Bond, run <code className="rounded bg-stone-100 px-1.5 py-0.5 text-[12px]">bond open</code>
+            . For your phone, run <code className="rounded bg-stone-100 px-1.5 py-0.5 text-[12px]">bond phone</code> and scan the code.
+          </p>
         </form>
       </div>
     );

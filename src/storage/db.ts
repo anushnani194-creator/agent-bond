@@ -264,7 +264,6 @@ export class BondDatabase {
 
       CREATE INDEX IF NOT EXISTS idx_synced_contacts_handle_lower ON synced_contacts(LOWER(handle));
 
-      -- Owner <-> agent conversation in the web Chat page (single persistent thread)
       -- A tool call the agent's CLI refused (not in its allow list), waiting for the Owner.
       CREATE TABLE IF NOT EXISTS permission_requests (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
@@ -281,6 +280,22 @@ export class BondDatabase {
         resolved_at TEXT
       );
 
+      -- Items sent to the Owner's WhatsApp "Message yourself" chat. id is the #number the Owner replies with.
+      CREATE TABLE IF NOT EXISTS self_chat_notices (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        kind TEXT NOT NULL CHECK(kind IN ('approval','permission')),
+        ref_id INTEGER NOT NULL,
+        wa_message_id TEXT,
+        text TEXT NOT NULL DEFAULT '',
+        from_whatsapp INTEGER NOT NULL DEFAULT 0,
+        status TEXT NOT NULL DEFAULT 'open' CHECK(status IN ('open','closed')),
+        created_at TEXT NOT NULL DEFAULT (datetime('now')),
+        sent_at TEXT,
+        UNIQUE(kind, ref_id)
+      );
+      CREATE INDEX IF NOT EXISTS idx_self_chat_notices_wa ON self_chat_notices(wa_message_id);
+
+      -- Owner <-> agent conversation in the web Chat page (single persistent thread)
       CREATE TABLE IF NOT EXISTS owner_chat (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         role TEXT NOT NULL CHECK(role IN ('owner','agent')),
@@ -1175,6 +1190,68 @@ export class BondDatabase {
     this.stmt("UPDATE permission_requests SET status = ?, resolved_at = datetime('now') WHERE id = ?").run(status, id);
   }
 
+  // -------------------- WhatsApp self-chat notices --------------------
+
+  /** Creates (or returns the existing) notice for an approval / permission request. */
+  public upsertSelfChatNotice(input: { kind: SelfChatNoticeKind; refId: number; fromWhatsApp?: boolean }): SelfChatNoticeRecord {
+    this.stmt('INSERT OR IGNORE INTO self_chat_notices (kind, ref_id, from_whatsapp) VALUES (?, ?, ?)').run(
+      input.kind,
+      input.refId,
+      input.fromWhatsApp ? 1 : 0
+    );
+    if (input.fromWhatsApp) {
+      this.stmt('UPDATE self_chat_notices SET from_whatsapp = 1 WHERE kind = ? AND ref_id = ?').run(input.kind, input.refId);
+    }
+    return this.getSelfChatNoticeFor(input.kind, input.refId)!;
+  }
+
+  public getSelfChatNotice(id: number): SelfChatNoticeRecord | null {
+    const row = this.stmt('SELECT * FROM self_chat_notices WHERE id = ?').get(id) as Record<string, unknown> | undefined;
+    return row ? this.mapSelfChatNotice(row) : null;
+  }
+
+  public getSelfChatNoticeFor(kind: SelfChatNoticeKind, refId: number): SelfChatNoticeRecord | null {
+    const row = this.stmt('SELECT * FROM self_chat_notices WHERE kind = ? AND ref_id = ?').get(kind, refId) as
+      | Record<string, unknown>
+      | undefined;
+    return row ? this.mapSelfChatNotice(row) : null;
+  }
+
+  /** All notices delivered in one WhatsApp message (several when they were bundled). */
+  public listSelfChatNoticesByWaId(waMessageId: string): SelfChatNoticeRecord[] {
+    return (this.stmt('SELECT * FROM self_chat_notices WHERE wa_message_id = ? ORDER BY id').all(waMessageId) as Array<
+      Record<string, unknown>
+    >).map((r) => this.mapSelfChatNotice(r));
+  }
+
+  public listOpenSelfChatNotices(): SelfChatNoticeRecord[] {
+    return (this.stmt("SELECT * FROM self_chat_notices WHERE status = 'open' AND wa_message_id IS NOT NULL ORDER BY id").all() as Array<
+      Record<string, unknown>
+    >).map((r) => this.mapSelfChatNotice(r));
+  }
+
+  public markSelfChatNoticeSent(id: number, waMessageId: string, text: string): void {
+    this.stmt("UPDATE self_chat_notices SET wa_message_id = ?, text = ?, sent_at = datetime('now') WHERE id = ?").run(waMessageId, text, id);
+  }
+
+  public closeSelfChatNotice(id: number): void {
+    this.stmt("UPDATE self_chat_notices SET status = 'closed' WHERE id = ?").run(id);
+  }
+
+  private mapSelfChatNotice(row: Record<string, unknown>): SelfChatNoticeRecord {
+    return {
+      id: Number(row['id']),
+      kind: row['kind'] === 'permission' ? 'permission' : 'approval',
+      refId: Number(row['ref_id']),
+      waMessageId: (row['wa_message_id'] as string | null) ?? null,
+      text: String(row['text'] ?? ''),
+      fromWhatsApp: Number(row['from_whatsapp']) === 1,
+      status: row['status'] === 'closed' ? 'closed' : 'open',
+      createdAt: String(row['created_at']),
+      sentAt: (row['sent_at'] as string | null) ?? null,
+    };
+  }
+
   private mapPermissionRequest(row: Record<string, unknown>): PermissionRequestRecord {
     let tools: Array<{ tool: string; input: unknown }> = [];
     try {
@@ -1412,6 +1489,22 @@ export class BondDatabase {
     return rows.map((r) => this.mapDocument(r));
   }
 
+}
+
+export type SelfChatNoticeKind = 'approval' | 'permission';
+
+export interface SelfChatNoticeRecord {
+  /** The #number shown to the Owner. */
+  id: number;
+  kind: SelfChatNoticeKind;
+  refId: number;
+  waMessageId: string | null;
+  text: string;
+  /** The Owner started this from WhatsApp (an `@bond …` message), so answers go back there too. */
+  fromWhatsApp: boolean;
+  status: 'open' | 'closed';
+  createdAt: string;
+  sentAt: string | null;
 }
 
 export interface PermissionRequestRecord {

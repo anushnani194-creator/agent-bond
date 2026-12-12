@@ -114,6 +114,11 @@ export const AgentOutputSchema = z.object({
   warnings: z.array(z.string()).default([]),
   extracted_document: ExtractedDocumentSchema.nullable().default(null),
   planned_actions: z.array(PlannedActionSchema).default([]),
+  /** Files the agent made for the Owner/group (paths inside the workspace, e.g. work/invoice-001.pdf). */
+  files: z.array(z.string()).optional(),
+  /** Things the agent wants to check on later. */
+  follow_ups: z.array(z.object({ at: z.string(), about: z.string(), group: z.string().nullable().optional() })).optional(),
+  cancel_follow_ups: z.array(z.number()).optional(),
 });
 
 export type AgentOutput = z.infer<typeof AgentOutputSchema>;

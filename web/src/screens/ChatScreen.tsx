@@ -10,13 +10,14 @@ import {
   FileText,
   Loader2,
   Lock,
+  Paperclip,
   Pause,
   Play,
   Search,
   Settings2,
   X,
 } from 'lucide-react';
-import { apiFetch } from '../api';
+import { apiFetch, fileUrl, uploadFile, type UploadedFile } from '../api';
 import { PermissionCard } from '../PermissionCard';
 import type { ApprovalView, FeedMessage, FeedPayload, OwnerChatEntry, PermissionRequestView, SyncedGroup } from '../types';
 import { Avatar, Button, GroupChip, GroupDot, dayLabel, formatTime, groupColor, initials, toMs } from '../ui';
@@ -180,11 +181,17 @@ export const ChatScreen: React.FC<Props> = ({
     stickToBottom.current = el.scrollHeight - el.scrollTop - el.clientHeight < 120;
   };
 
-  async function send(text: string) {
-    setPendingOwner({ id: -1, role: 'owner', text, meta: null, createdMs: Date.now() });
+  async function send(text: string, files: UploadedFile[] = []) {
+    setPendingOwner({
+      id: -1,
+      role: 'owner',
+      text: text || 'Have a look at this file.',
+      meta: files.length ? { attachments: files.map((f) => ({ name: f.name, mime: f.mime, size: f.size })) } : null,
+      createdMs: Date.now(),
+    });
     stickToBottom.current = true;
     try {
-      await apiFetch('/api/command', { method: 'POST', body: { text } });
+      await apiFetch('/api/command', { method: 'POST', body: { text, attachments: files.map((f) => f.token) } });
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not send');
     } finally {
@@ -491,8 +498,9 @@ export const ChatScreen: React.FC<Props> = ({
           <div className="flex justify-end">
             <div className={`max-w-[80%] rounded-xl rounded-tr-sm bg-zinc-900 px-3 pb-1.5 pt-2 text-white shadow-sm ${it.pending ? 'opacity-70' : ''}`}>
               <div className="mb-0.5 flex items-center gap-1 text-[11px] font-medium text-zinc-400">
-                <Lock className="h-3 w-3" aria-hidden="true" /> To Agent Bond · only you see this
+                <Lock className="h-3 w-3" aria-hidden="true" /> To Agent Bond · {it.entry.meta?.source === 'whatsapp' ? 'from WhatsApp' : 'only you see this'}
               </div>
+              {it.entry.meta?.attachments?.length ? <FileChips dark files={it.entry.meta.attachments} /> : null}
               <div className="whitespace-pre-wrap break-words text-[15px] leading-snug">
                 <OwnerText text={it.entry.text} />
               </div>
@@ -513,9 +521,12 @@ export const ChatScreen: React.FC<Props> = ({
                 }`}
               >
                 <div className="mb-0.5 flex items-center gap-1 text-[11px] font-medium text-zinc-500">
-                  <Lock className="h-3 w-3" aria-hidden="true" /> Agent Bond · private
+                  <Lock className="h-3 w-3" aria-hidden="true" /> Agent Bond · {it.entry.meta?.source === 'whatsapp' ? 'answered on WhatsApp' : 'private'}
                 </div>
                 <div className="whitespace-pre-wrap break-words text-[15px] leading-snug">{it.entry.text}</div>
+                {it.entry.meta?.files?.length ? (
+                  <FileChips files={it.entry.meta.files.map((f) => ({ name: f.split('/').pop() ?? f, mime: '', size: 0, ref: `ws:${f}` }))} />
+                ) : null}
                 <div className="mt-0.5 text-right text-[11px] text-zinc-500">{formatTime(it.at)}</div>
               </div>
               {approval && <DraftCard approval={approval} groupMap={groupMap} onResolve={resolveApproval} />}
@@ -812,15 +823,69 @@ interface PickItem {
 
 type SendMode = 'agent' | 'me';
 
+interface PendingFile {
+  id: string;
+  name: string;
+  size: number;
+  status: 'uploading' | 'ready' | 'error';
+  uploaded?: UploadedFile;
+  error?: string;
+}
+
+const formatSize = (n: number) => (n >= 1024 * 1024 ? `${(n / 1024 / 1024).toFixed(1)} MB` : `${Math.max(1, Math.round(n / 1024))} KB`);
+
+/** Files on a chat message: photos as thumbnails, everything else as a chip to open/download. */
+const FileChips: React.FC<{ files: Array<{ name: string; mime: string; size: number; ref?: string }>; dark?: boolean }> = ({ files, dark }) => (
+  <div className="my-1 flex flex-wrap gap-1.5">
+    {files.map((f, i) =>
+      f.ref && /^image\//.test(f.mime) ? (
+        <a key={i} href={fileUrl(f.ref)} target="_blank" rel="noreferrer" className="block overflow-hidden rounded-lg">
+          <img src={fileUrl(f.ref)} alt={f.name} className="max-h-48 max-w-[240px] object-cover" />
+        </a>
+      ) : (
+        <a
+          key={i}
+          href={f.ref ? fileUrl(f.ref, true) : undefined}
+          className={`inline-flex max-w-[280px] items-center gap-1.5 rounded-lg px-2.5 py-1.5 text-[13px] ${
+            dark ? 'bg-white/10 text-white hover:bg-white/20' : 'border border-stone-200 bg-stone-50 text-zinc-800 hover:bg-stone-100'
+          }`}
+        >
+          <Paperclip className="h-3.5 w-3.5 flex-none" aria-hidden="true" />
+          <span className="truncate">{f.name}</span>
+          {f.size > 0 && <span className={`flex-none text-[11px] ${dark ? 'text-zinc-400' : 'text-zinc-500'}`}>{formatSize(f.size)}</span>}
+        </a>
+      )
+    )}
+  </div>
+);
+
 const Composer: React.FC<{
   groups: SyncedGroup[];
   activeGroup: SyncedGroup | null;
   prefill: string | null;
   onPrefillUsed: () => void;
   busy: boolean;
-  onSend: (text: string) => Promise<void>;
+  onSend: (text: string, files?: UploadedFile[]) => Promise<void>;
 }> = ({ groups, activeGroup, prefill, onPrefillUsed, busy, onSend }) => {
   const [text, setText] = useState('');
+  const [files, setFiles] = useState<PendingFile[]>([]);
+  const [dragging, setDragging] = useState(false);
+  const fileInput = useRef<HTMLInputElement>(null);
+  const uploading = files.some((f) => f.status === 'uploading');
+  const ready = files.filter((f) => f.status === 'ready' && f.uploaded).map((f) => f.uploaded!);
+
+  const addFiles = (list: FileList | File[] | null) => {
+    if (!list || activeGroup) return;
+    for (const file of Array.from(list)) {
+      const id = `${file.name}-${file.size}-${Date.now()}-${Math.random()}`;
+      setFiles((prev) => [...prev, { id, name: file.name, size: file.size, status: 'uploading' }]);
+      uploadFile(file)
+        .then((uploaded) => setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'ready', uploaded } : f))))
+        .catch((err) =>
+          setFiles((prev) => prev.map((f) => (f.id === id ? { ...f, status: 'error', error: err instanceof Error ? err.message : 'Upload failed' } : f)))
+        );
+    }
+  };
   const [caret, setCaret] = useState(0);
   const [highlight, setHighlight] = useState(0);
   const [dismissed, setDismissed] = useState(false);
@@ -898,7 +963,16 @@ const Composer: React.FC<{
 
   const submit = async () => {
     let value = text.trim();
-    if (!value || busy) return;
+    if ((!value && ready.length === 0) || busy || uploading) return;
+    if (ready.length > 0 && !activeGroup) {
+      const sent = ready;
+      setText('');
+      setCaret(0);
+      setFiles([]);
+      await onSend(value, sent);
+      return;
+    }
+    if (!value) return;
     // Inside a group: plain text is about THIS group. "Agent drafts it" -> agent writes it; "Send as me" -> exact text.
     if (activeGroup && !value.startsWith('@')) {
       value = mode === 'me' ? `@${activeGroup.handle} exact: ${value}` : `@${activeGroup.handle} ${value}`;
@@ -979,8 +1053,78 @@ const Composer: React.FC<{
             ))}
           </div>
         )}
-        <div className="flex items-end gap-2">
-          <div className="flex min-w-0 flex-1 items-end rounded-[22px] border border-stone-300 bg-white px-4 py-2.5 focus-within:border-zinc-400">
+        {files.length > 0 && (
+          <div className="mb-2 flex flex-wrap gap-1.5">
+            {files.map((f) => (
+              <span
+                key={f.id}
+                title={f.error ?? f.uploaded?.note ?? undefined}
+                className={`inline-flex max-w-[260px] items-center gap-1.5 rounded-full border py-1 pl-2.5 pr-1 text-[13px] ${
+                  f.status === 'error' ? 'border-rose-200 bg-rose-50 text-rose-800' : 'border-stone-200 bg-white'
+                }`}
+              >
+                {f.status === 'uploading' ? (
+                  <Loader2 className="h-3.5 w-3.5 flex-none animate-spin text-zinc-500" aria-hidden="true" />
+                ) : (
+                  <Paperclip className="h-3.5 w-3.5 flex-none text-zinc-500" aria-hidden="true" />
+                )}
+                <span className="truncate">{f.name}</span>
+                <span className="flex-none text-[11px] text-zinc-500">{f.status === 'error' ? 'failed' : formatSize(f.size)}</span>
+                <button
+                  type="button"
+                  aria-label={`Remove ${f.name}`}
+                  onClick={() => setFiles((prev) => prev.filter((x) => x.id !== f.id))}
+                  className="flex h-5 w-5 flex-none items-center justify-center rounded-full text-zinc-500 hover:bg-stone-200"
+                >
+                  <X className="h-3.5 w-3.5" aria-hidden="true" />
+                </button>
+              </span>
+            ))}
+          </div>
+        )}
+        <div
+          className="flex items-end gap-2"
+          onDragOver={(e) => {
+            if (activeGroup || !e.dataTransfer.types.includes('Files')) return;
+            e.preventDefault();
+            setDragging(true);
+          }}
+          onDragLeave={() => setDragging(false)}
+          onDrop={(e) => {
+            if (activeGroup) return;
+            e.preventDefault();
+            setDragging(false);
+            addFiles(e.dataTransfer.files);
+          }}
+        >
+          {!activeGroup && (
+            <>
+              <input
+                ref={fileInput}
+                type="file"
+                multiple
+                className="hidden"
+                onChange={(e) => {
+                  addFiles(e.target.files);
+                  e.target.value = '';
+                }}
+              />
+              <button
+                type="button"
+                aria-label="Attach files"
+                title="Attach files — PDF, Excel, Word, photos, voice notes, videos…"
+                onClick={() => fileInput.current?.click()}
+                className="flex h-11 w-11 flex-none items-center justify-center rounded-full text-zinc-600 transition hover:bg-stone-200"
+              >
+                <Paperclip className="h-5 w-5" aria-hidden="true" />
+              </button>
+            </>
+          )}
+          <div
+            className={`flex min-w-0 flex-1 items-end rounded-[22px] border bg-white px-4 py-2.5 focus-within:border-zinc-400 ${
+              dragging ? 'border-teal-500 ring-2 ring-teal-200' : 'border-stone-300'
+            }`}
+          >
             <label htmlFor="composer" className="sr-only">
               Message
             </label>
@@ -997,6 +1141,12 @@ const Composer: React.FC<{
               onKeyUp={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
               onClick={(e) => setCaret(e.currentTarget.selectionStart ?? 0)}
               onKeyDown={onKeyDown}
+              onPaste={(e) => {
+                if (e.clipboardData.files.length > 0 && !activeGroup) {
+                  e.preventDefault();
+                  addFiles(e.clipboardData.files);
+                }
+              }}
               role="combobox"
               aria-expanded={pickerOpen}
               aria-controls="mention-list"
@@ -1007,7 +1157,7 @@ const Composer: React.FC<{
           <button
             type="button"
             aria-label="Send"
-            disabled={!text.trim() || busy}
+            disabled={(!text.trim() && ready.length === 0) || busy || uploading}
             onClick={() => void submit()}
             className="flex h-11 w-11 flex-none items-center justify-center rounded-full bg-teal-700 text-white transition hover:bg-teal-800 disabled:bg-stone-300"
           >
@@ -1019,7 +1169,7 @@ const Composer: React.FC<{
             ? mode === 'me'
               ? 'Sent to the group exactly as typed.'
               : 'The agent writes the message — you review it before it goes out.'
-            : '@group to talk to a group · no @ = a private question to the agent · Shift+Enter for a new line'}
+            : '@group to talk to a group · no @ = a private question to the agent · 📎 or drop files to send them · Shift+Enter for a new line'}
         </p>
       </div>
     </div>

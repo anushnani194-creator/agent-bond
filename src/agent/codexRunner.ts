@@ -3,7 +3,7 @@ import os from 'node:os';
 import path from 'node:path';
 import type { AppConfig } from '../types.js';
 import { AGENT_OUTPUT_SCHEMA, buildAgentPrompt, parseAgentJsonText, toStrictSchema, type AgentBrain, type AgentResult, type AgentRunContext } from './brain.js';
-import { runCli } from './claudeRunner.js';
+import { agentEnv, runCli } from './claudeRunner.js';
 
 /**
  * OpenAI Codex CLI (`codex exec`) on the Owner's ChatGPT plan. Reads AGENTS.md and
@@ -17,13 +17,14 @@ export class CodexRunner implements AgentBrain {
     private readonly getBin: () => string = () => 'codex'
   ) {}
 
-  public buildArgs(schemaFile: string, outFile: string): string[] {
+  public buildArgs(schemaFile: string, outFile: string, trust: AgentRunContext['trust'] = 'group'): string[] {
     const args = [
       'exec',
       '--json',
       '--skip-git-repo-check',
       '--sandbox',
-      'read-only',
+      // Private runs may work in the agent's own folder; group runs stay read-only.
+      trust === 'owner' ? 'workspace-write' : 'read-only',
       '-C',
       this.config.agentWorkspaceDir,
       '--output-schema',
@@ -46,10 +47,11 @@ export class CodexRunner implements AgentBrain {
     const outFile = path.join(dir, 'answer.json');
     fs.writeFileSync(schemaFile, JSON.stringify(toStrictSchema(AGENT_OUTPUT_SCHEMA)));
     try {
-      const { stdout, stderr, code } = await runCli(this.getBin(), this.buildArgs(schemaFile, outFile), buildAgentPrompt(context), {
+      const { stdout, stderr, code } = await runCli(this.getBin(), this.buildArgs(schemaFile, outFile, context.trust), buildAgentPrompt(context), {
         cwd: this.config.agentWorkspaceDir,
         timeoutMs: this.config.claudeTimeoutMs,
         label: 'Codex CLI',
+        env: agentEnv(this.config),
       });
       const finalText = fs.existsSync(outFile) ? fs.readFileSync(outFile, 'utf8') : '';
       if (!finalText.trim()) {

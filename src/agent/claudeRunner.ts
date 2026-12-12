@@ -2,7 +2,8 @@ import { spawn } from 'node:child_process';
 import fs from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../types.js';
-import { ensureAgentSettings } from './agentSettings.js';
+import { ensureAgentSettings, ensureOwnerSettings } from './agentSettings.js';
+import { privateAllowedTools, readPolicy } from './toolPolicy.js';
 import {
   AGENT_OUTPUT_JSON_SCHEMA,
   buildAgentPrompt,
@@ -26,10 +27,10 @@ export function runCli(
   bin: string,
   args: string[],
   input: string,
-  opts: { cwd: string; timeoutMs: number; label: string }
+  opts: { cwd: string; timeoutMs: number; label: string; env?: Record<string, string> }
 ): Promise<CliRunOutput> {
   return new Promise((resolve, reject) => {
-    const child = spawn(bin, args, { cwd: opts.cwd, windowsHide: true, env: process.env });
+    const child = spawn(bin, args, { cwd: opts.cwd, windowsHide: true, env: { ...process.env, ...opts.env } });
     let out = '';
     let err = '';
     const timer = setTimeout(() => {
@@ -49,6 +50,15 @@ export function runCli(
     child.stdin.write(input);
     child.stdin.end();
   });
+}
+
+/** Environment for agent runs: the history database, and the agent's own Python (PDF/Excel/Word libraries) first on PATH. */
+export function agentEnv(config: AppConfig): Record<string, string> {
+  const venvBin = path.join(config.agentWorkspaceDir, '.venv', 'bin');
+  return {
+    BOND_DB: path.join(config.dataDir, 'agent-bond.db'),
+    ...(fs.existsSync(venvBin) ? { PATH: `${venvBin}${path.delimiter}${process.env.PATH ?? ''}`, VIRTUAL_ENV: path.dirname(venvBin) } : {}),
+  };
 }
 
 /** Parse `claude -p --output-format json` into the agent answer + session/permission info. */
@@ -108,14 +118,20 @@ export class ClaudeCodeRunner implements AgentBrain {
       '--permission-mode',
       'dontAsk',
       '--model',
-      this.getModel() || this.config.claudeModel,
+      context.model || this.getModel() || this.config.claudeModel,
     ];
-    // The workspace's own settings carry the allow list; always pass them (the folder is not "trusted").
-    args.push('--settings', ensureAgentSettings(this.config.agentWorkspaceDir));
-    if (context.resume) {
-      args.push('--resume', context.resume.sessionId);
-      if (context.resume.allowTools.length > 0) args.push('--allowedTools', ...context.resume.allowTools);
-    }
+    const ws = this.config.agentWorkspaceDir;
+    const owner = context.trust === 'owner';
+    // Private runs: the workbench settings (sandboxed programs, memory/work writes) and the business
+    // connectors without asking. Group runs: the plain settings, and no programs or file writes at all.
+    args.push('--settings', owner ? ensureOwnerSettings(ws) : ensureAgentSettings(ws));
+    const allow = new Set(context.resume?.allowTools ?? []);
+    // The Owner, and teammates the Owner trusts, get look-ups/drafts on the business connectors.
+    if (owner || context.trustedSender) for (const t of privateAllowedTools(readPolicy(ws))) allow.add(t);
+    const session = context.resume?.sessionId ?? context.continueSession;
+    if (session) args.push('--resume', session);
+    if (allow.size > 0) args.push('--allowedTools', ...allow);
+    if (!owner) args.push('--disallowedTools', 'Bash', 'Edit', 'Write', 'NotebookEdit');
     return args;
   }
 
@@ -125,6 +141,7 @@ export class ClaudeCodeRunner implements AgentBrain {
       cwd: this.config.agentWorkspaceDir,
       timeoutMs: this.config.claudeTimeoutMs,
       label: 'Claude CLI',
+      env: agentEnv(this.config),
     });
     if (code !== 0 && !stdout.trim()) {
       throw new Error(`Claude CLI exited with code ${code}: ${stderr.trim()}`);

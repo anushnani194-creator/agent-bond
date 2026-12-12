@@ -10,6 +10,7 @@ export interface RuntimeControlSnapshot {
   provider: AgentProvider;
   fallbackEnabled: boolean;
   rateLimitedUntil: string | null;
+  whatsappAsk: { enabled: boolean; graceMs: number };
 }
 
 /**
@@ -21,6 +22,14 @@ export class RuntimeControlPlane {
 
   constructor(private readonly db: BondDatabase) {}
 
+  /** A saved non-negative number, or the default when nothing is saved (an empty value is not 0). */
+  private numberSetting(key: string, fallback: number): number {
+    const value = this.db.getSetting(key);
+    if (value === null || value.trim() === '') return fallback;
+    const n = Number(value);
+    return Number.isFinite(n) && n >= 0 ? n : fallback;
+  }
+
   public isMasterPaused(): boolean {
     return this.db.getSetting('master_paused') === 'true';
   }
@@ -31,8 +40,7 @@ export class RuntimeControlPlane {
 
   /** Quiet window that bundles rapid-fire messages from one sender into one agent run. */
   public getDebounceMs(): number {
-    const raw = Number(this.db.getSetting('debounce_ms'));
-    return Number.isFinite(raw) && raw >= 0 ? raw : 6000;
+    return this.numberSetting('debounce_ms', 6000);
   }
 
   public setDebounceMs(ms: number): void {
@@ -69,6 +77,24 @@ export class RuntimeControlPlane {
     this.db.setSetting(provider === 'claude' ? 'claude_model' : 'codex_model', model ?? '');
   }
 
+  /** Send items that need the Owner (approvals, permissions) to their WhatsApp "Message yourself" chat. */
+  public isWhatsAppAskEnabled(): boolean {
+    return this.db.getSetting('wa_ask_enabled') !== 'false';
+  }
+
+  public setWhatsAppAskEnabled(enabled: boolean): void {
+    this.db.setSetting('wa_ask_enabled', enabled ? 'true' : 'false');
+  }
+
+  /** How long to wait before pinging WhatsApp — handled in the web app meanwhile means no ping at all. */
+  public getWhatsAppAskGraceMs(): number {
+    return this.numberSetting('wa_ask_grace_ms', 60_000);
+  }
+
+  public setWhatsAppAskGraceMs(ms: number): void {
+    this.db.setSetting('wa_ask_grace_ms', String(Math.max(0, Math.min(30 * 60_000, Math.floor(ms)))));
+  }
+
   public setRateLimitedFor(durationMs: number, nowMs = Date.now()): void {
     this.rateLimitedUntilMs = nowMs + durationMs;
   }
@@ -94,6 +120,7 @@ export class RuntimeControlPlane {
       provider: this.getProvider(),
       fallbackEnabled: this.isFallbackEnabled(),
       rateLimitedUntil: this.getRateLimitedUntilIso(nowMs),
+      whatsappAsk: { enabled: this.isWhatsAppAskEnabled(), graceMs: this.getWhatsAppAskGraceMs() },
     };
   }
 }

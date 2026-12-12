@@ -1,6 +1,10 @@
 import { EventEmitter } from 'node:events';
+import fs from 'node:fs';
 import path from 'node:path';
+import { createHash, randomBytes } from 'node:crypto';
 import makeWASocket, {
+  decryptPollVote,
+  normalizeMessageContent,
   DisconnectReason,
   downloadMediaMessage,
   fetchLatestBaileysVersion,
@@ -137,7 +141,12 @@ export interface IncomingNormalizedMessage {
 export type MessageRoute =
   | { kind: 'member_group_message' }
   | { kind: 'owner_group_message' }
+  /** Something the Owner typed in their own "Message yourself" chat. */
+  | { kind: 'owner_self_chat' }
   | { kind: 'ignored'; reason: string };
+
+/** Every message the agent writes in the Owner's self-chat starts with this, so it never reads its own notices. */
+export const SELF_CHAT_AGENT_PREFIX = '🤖';
 
 export interface WhatsAppTransport {
   getStatus(): ConnectionStatus;
@@ -152,6 +161,10 @@ export interface WhatsAppTransport {
   sendTyping(jid: string, durationMs?: number): Promise<void>;
   /** Set a persistent "typing…" / cleared presence in a chat (best-effort). */
   setTypingPresence?(jid: string, typing: boolean): Promise<void>;
+  /** Send a file (PDF, Excel, image…) as a WhatsApp document. */
+  sendDocument?(jid: string, filePath: string, caption?: string): Promise<string | null>;
+  /** Send a file into the Owner's own "Message yourself" chat. */
+  sendSelfDocument?(filePath: string, caption?: string): Promise<string | null>;
   sendTextMessage(
     jid: string,
     text: string,
@@ -161,6 +174,13 @@ export interface WhatsAppTransport {
   getActiveGroupJids?(): string[];
   setActiveGroupJids?(jids: string[]): void;
   syncGroupsAndContacts?(): Promise<DirectorySyncResult>;
+  // the Owner's own "Message yourself" chat
+  sendSelfMessage?(text: string, options?: { quotedWaMessageId?: string }): Promise<string | null>;
+  /** A tappable poll in the self-chat (single choice). Returns its id and the secret needed to read votes. */
+  sendSelfPoll?(name: string, options: string[]): Promise<{ id: string; secret: string } | null>;
+  /** Reads a vote on one of our polls: the chosen option names (empty = vote removed), or null if it can't be read. */
+  readPollVote?(poll: { id: string; secret: string; options: string[] }, vote: { encPayload: Uint8Array; encIv: Uint8Array }, voterJid: string): string[] | null;
+  editSelfMessage?(waMessageId: string, text: string): Promise<boolean>;
 }
 
 export function normalizeJid(jid: string | null | undefined): string {
@@ -265,12 +285,41 @@ export function classifyIncomingMessage(input: {
     return { kind: 'member_group_message' };
   }
 
-  // 2. Everything else is ignored: direct messages and groups the agent isn't switched on for
+  // 2. The Owner's own "Message yourself" chat (never anyone else's DMs)
+  if (!isGroupJid(remote) && input.fromMe) {
+    const own = new Set(input.ownJids.map(normalizeJid).filter(Boolean));
+    if (own.has(remote)) {
+      if (input.body.trim().startsWith(SELF_CHAT_AGENT_PREFIX)) return { kind: 'ignored', reason: 'self_chat_agent_echo' };
+      return { kind: 'owner_self_chat' };
+    }
+  }
+
+  // 3. Everything else is ignored: direct messages and groups the agent isn't switched on for
   return {
     kind: 'ignored',
     reason: isGroupJid(remote) ? 'unwatched_group' : 'direct_message_blocked',
   };
 }
+
+const DOC_MIME: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.xls': 'application/vnd.ms-excel',
+  '.csv': 'text/csv',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.pptx': 'application/vnd.openxmlformats-officedocument.presentationml.presentation',
+  '.txt': 'text/plain',
+  '.md': 'text/markdown',
+  '.json': 'application/json',
+  '.zip': 'application/zip',
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+};
+
+/** Messages WhatsApp held for us longer than this are history, not something to answer now. */
+const OFFLINE_MAX_AGE_MS = 6 * 3600_000;
 
 export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   private sock: WASocket | null = null;
@@ -280,6 +329,13 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   private targetGroupJid: string;
   private activeGroupJids = new Set<string>();
   private readonly sentMessageIds = new Set<string>();
+  /** Ids already handed to the app (WhatsApp can deliver one message twice around a reconnect). */
+  private readonly seenMessageIds = new Set<string>();
+  /** Last time WhatsApp delivered anything at all (any chat) — to notice a connection that stopped receiving. */
+  private lastInboundMs = Date.now();
+  private stallTimer: NodeJS.Timeout | null = null;
+  private caughtUp = 0;
+  private caughtUpTimer: NodeJS.Timeout | null = null;
   private readonly rawMessageCache = new Map<string, WAMessage>();
   private readonly contactCache = new Map<string, SyncedContactDirectoryItem>();
   private stopped = false;
@@ -459,7 +515,11 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     const version = await this.resolveVersion();
     if (!isCurrent() || this.stopped) return;
 
-    const logger = pino({ level: process.env.BAILEYS_LOG_LEVEL ?? 'silent' });
+    // WhatsApp's own warnings (failed decryption, bad sessions…) go to data/logs/whatsapp.log.
+    const logger = pino(
+      { level: process.env.BAILEYS_LOG_LEVEL ?? 'warn' },
+      pino.destination({ dest: path.join(this.config.dataDir, 'logs', 'whatsapp.log'), mkdir: true, sync: false })
+    );
     const sock = makeWASocket({
       ...(version ? { version } : {}),
       auth: state,
@@ -577,6 +637,8 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
           if (isCurrent() && this.status === 'connected') this.reconnectAttempts = 0;
         }, 60_000);
         this.stableTimer.unref();
+        this.lastInboundMs = Date.now();
+        this.startStallWatch();
         // The orchestrator decides whether a full directory sync is actually needed.
         this.emit('connected', { ownJids: this.ownJids });
       }
@@ -591,12 +653,40 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
 
     sock.ev.on('messages.upsert', async (event) => {
       if (!isCurrent()) return;
-      // Only handle real-time messages; never process historical sync dumps
-      if (event.type !== 'notify') return;
+      this.lastInboundMs = Date.now();
+      // 'notify' = arrived live. 'append' = WhatsApp held it while we were offline (laptop asleep,
+      // reconnect) and delivers it now — also our own sends echoing back. Recent held messages must
+      // be answered too; our own echoes and old history must not.
+      const offline = event.type !== 'notify';
 
       for (const rawMsg of event.messages) {
+        // Taps on our polls and reactions to our messages in your own chat = answers.
+        const content = normalizeMessageContent(rawMsg.message);
+        if (content?.pollUpdateMessage || content?.reactionMessage) {
+          const id = rawMsg.key.id ?? '';
+          if (!id || this.seenMessageIds.has(id)) continue;
+          this.seenMessageIds.add(id);
+          if (!rawMsg.key.fromMe || !this.ownJids.includes(normalizeJid(rawMsg.key.remoteJid))) continue;
+          if (content.pollUpdateMessage?.vote?.encPayload && content.pollUpdateMessage.vote.encIv) {
+            this.emit('poll_vote', {
+              pollId: content.pollUpdateMessage.pollCreationMessageKey?.id ?? '',
+              vote: { encPayload: content.pollUpdateMessage.vote.encPayload, encIv: content.pollUpdateMessage.vote.encIv },
+              voterJid: normalizeJid(rawMsg.key.participant || rawMsg.key.remoteJid),
+            });
+          } else if (content.reactionMessage) {
+            this.emit('reaction', { targetId: content.reactionMessage.key?.id ?? '', emoji: content.reactionMessage.text ?? '' });
+          }
+          continue;
+        }
         const normalized = this.normalizeBaileysMessage(rawMsg);
         if (!normalized) continue;
+        if (this.seenMessageIds.has(normalized.waMessageId)) continue;
+        if (offline) {
+          const ownEcho = normalized.fromMe && (this.sentMessageIds.has(normalized.waMessageId) || /^3EB0/i.test(normalized.waMessageId));
+          if (ownEcho || Date.now() - normalized.timestampMs > OFFLINE_MAX_AGE_MS) continue;
+        }
+        this.seenMessageIds.add(normalized.waMessageId);
+        if (this.seenMessageIds.size > 5000) this.seenMessageIds.delete(this.seenMessageIds.values().next().value!);
 
         // Opportunistically learn pushName for known senders
         if (!normalized.fromMe && normalized.senderJid && normalized.senderName && normalized.senderName !== 'Member') {
@@ -630,13 +720,48 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         }
 
         this.cacheRawMessage(normalized.waMessageId, rawMsg);
+        if (route.kind === 'owner_self_chat') this.selfChatJid = normalizeJid(normalized.remoteJid);
+        if (offline) this.noteCaughtUp();
         this.emit('routed_message', { route, message: normalized });
       }
     });
   }
 
+  /** Counts held messages handed over after a reconnect, and reports them once. */
+  private noteCaughtUp(): void {
+    this.caughtUp++;
+    if (this.caughtUpTimer) return;
+    this.caughtUpTimer = setTimeout(() => {
+      this.caughtUpTimer = null;
+      this.emit('caught_up', { count: this.caughtUp });
+      this.caughtUp = 0;
+    }, 5_000);
+    this.caughtUpTimer.unref?.();
+  }
+
+  /**
+   * A connection can stay "open" while WhatsApp stops delivering to it (seen after the laptop
+   * sleeps or a "Bad session" error): messages then only arrive at the next reconnect. With hundreds
+   * of groups, total silence for this long means that — so reconnect, which hands over what's waiting.
+   */
+  private startStallWatch(): void {
+    if (this.stallTimer) return;
+    const limitMs = Number(process.env.WA_STALL_MINUTES ?? 20) * 60_000;
+    this.stallTimer = setInterval(() => {
+      if (this.stopped || this.status !== 'connected' || !this.sock) return;
+      if (Date.now() - this.lastInboundMs < limitMs) return;
+      this.emit('receive_stalled', { silentForMs: Date.now() - this.lastInboundMs });
+      this.lastInboundMs = Date.now();
+      this.teardownSocket();
+      this.handleClose(null, `Nothing received for ${Math.round(limitMs / 60_000)} min — reconnecting to collect waiting messages`);
+    }, 60_000);
+    this.stallTimer.unref?.();
+  }
+
   public async stop(): Promise<void> {
     this.stopped = true;
+    if (this.stallTimer) clearInterval(this.stallTimer);
+    this.stallTimer = null;
     this.clearReconnectTimer();
     if (this.stableTimer) clearTimeout(this.stableTimer);
     if (this.groupRefreshTimer) clearTimeout(this.groupRefreshTimer);
@@ -768,6 +893,26 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     }
   }
 
+  public async sendDocument(jid: string, filePath: string, caption?: string): Promise<string | null> {
+    if (!this.sock || this.status !== 'connected') throw new Error('WhatsApp is not connected.');
+    const fileName = path.basename(filePath);
+    const mimetype = DOC_MIME[path.extname(fileName).toLowerCase()] ?? 'application/octet-stream';
+    const buffer = fs.readFileSync(filePath);
+    const content = mimetype.startsWith('image/')
+      ? { image: buffer, caption, mimetype }
+      : { document: buffer, fileName, mimetype, caption };
+    const sent = await this.sock.sendMessage(jid, content);
+    const id = sent?.key?.id ?? null;
+    if (id) this.markSentMessageId(id);
+    return id;
+  }
+
+  public async sendSelfDocument(filePath: string, caption?: string): Promise<string | null> {
+    const jid = this.selfJid();
+    if (!jid) throw new Error('WhatsApp is not linked yet.');
+    return this.sendDocument(jid, filePath, caption);
+  }
+
   public async setTypingPresence(jid: string, typing: boolean): Promise<void> {
     if (!this.sock || this.status !== 'connected') return;
     try {
@@ -796,6 +941,93 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   }
 
 
+
+  /** The Owner's self-chat address: their own phone-number JID. */
+  /**
+   * The "Message yourself" chat. Newer accounts address it by the private `@lid` id, older ones by
+   * the phone number — so reply into the exact chat the Owner last wrote from, and remember
+   * whichever form WhatsApp accepts.
+   */
+  private selfChatJid: string | null = null;
+
+  private selfJid(): string | null {
+    return this.selfChatJid ?? this.ownJids.find((j) => j.endsWith('@s.whatsapp.net')) ?? this.ownJids[0] ?? null;
+  }
+
+  public async sendSelfMessage(text: string, options?: { quotedWaMessageId?: string }): Promise<string | null> {
+    const first = this.selfJid();
+    if (!first) throw new Error('WhatsApp is not linked yet.');
+    const quotedChat = options?.quotedWaMessageId
+      ? normalizeJid(this.rawMessageCache.get(options.quotedWaMessageId)?.key.remoteJid)
+      : '';
+    const chats = [...new Set([quotedChat || first, first, ...this.ownJids].filter(Boolean))];
+    let lastErr: unknown = null;
+    for (const jid of chats) {
+      // Quote only inside the chat the quoted message belongs to; otherwise WhatsApp says bad-request.
+      const tries = options?.quotedWaMessageId && jid === quotedChat ? [options, undefined] : [undefined];
+      for (const opts of tries) {
+        try {
+          const id = await this.sendTextMessage(jid, text, opts);
+          this.selfChatJid = jid;
+          return id;
+        } catch (err) {
+          lastErr = err;
+        }
+      }
+    }
+    throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+  }
+
+  public async sendSelfPoll(name: string, options: string[]): Promise<{ id: string; secret: string } | null> {
+    const first = this.selfChatJid || this.selfJid();
+    if (!this.sock || this.status !== 'connected' || !first) return null;
+    const secret = randomBytes(32);
+    let lastErr: unknown = null;
+    for (const jid of [...new Set([first, ...this.ownJids].filter(Boolean))]) {
+      try {
+        const sent = await this.sock.sendMessage(jid, { poll: { name, values: options, selectableCount: 1, messageSecret: secret } });
+        const id = sent?.key.id;
+        if (!id) continue;
+        this.sentMessageIds.add(id);
+        if (sent) this.cacheRawMessage(id, sent);
+        return { id, secret: secret.toString('base64') };
+      } catch (err) {
+        lastErr = err;
+      }
+    }
+    if (lastErr) throw lastErr instanceof Error ? lastErr : new Error(String(lastErr));
+    return null;
+  }
+
+  public readPollVote(poll: { id: string; secret: string; options: string[] }, vote: { encPayload: Uint8Array; encIv: Uint8Array }, voterJid: string): string[] | null {
+    const key = Buffer.from(poll.secret, 'base64');
+    // The phone may use our phone-number id or our LID for creator/voter — try each pairing.
+    const ids = [...new Set([voterJid, ...this.ownJids].filter(Boolean))];
+    for (const creator of ids) {
+      for (const voter of ids) {
+        try {
+          const decoded = decryptPollVote(vote, { pollCreatorJid: creator, pollMsgId: poll.id, pollEncKey: key, voterJid: voter });
+          const chosen = new Set((decoded.selectedOptions ?? []).map((b) => Buffer.from(b).toString('hex')));
+          return poll.options.filter((o) => chosen.has(createHash('sha256').update(Buffer.from(o)).digest('hex')));
+        } catch {
+          /* wrong pairing — try the next */
+        }
+      }
+    }
+    return null;
+  }
+
+  /** Edits a message the agent sent in the self-chat (WhatsApp allows this for about 15 minutes). */
+  public async editSelfMessage(waMessageId: string, text: string): Promise<boolean> {
+    const jid = this.selfJid();
+    if (!this.sock || this.status !== 'connected' || !jid) return false;
+    try {
+      await this.sock.sendMessage(jid, { text, edit: { remoteJid: jid, fromMe: true, id: waMessageId } });
+      return true;
+    } catch {
+      return false;
+    }
+  }
 
   private setStatus(status: ConnectionStatus): void {
     this.status = status;

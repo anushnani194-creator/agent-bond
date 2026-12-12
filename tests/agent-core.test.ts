@@ -147,7 +147,7 @@ describe('triage, prompt and CLI parsing', () => {
     expect(args[args.indexOf('--settings') + 1]).toBe(path.join(config.agentWorkspaceDir, '.claude', 'settings.json'));
     expect(args[args.indexOf('--model') + 1]).toBe('opus');
     const resumed = runner.buildArgs({ ...base, resume: { provider: 'claude', sessionId: 's9', allowTools: ['Write'], note: 'go' } });
-    expect(resumed.slice(resumed.indexOf('--resume'))).toEqual(['--resume', 's9', '--allowedTools', 'Write']);
+    expect(resumed.slice(resumed.indexOf('--resume'))).toEqual(['--resume', 's9', '--allowedTools', 'Write', '--disallowedTools', 'Bash', 'Edit', 'Write', 'NotebookEdit']);
   });
 
   it('runs Codex read-only with a strict output schema and reads its thread id', () => {
@@ -266,7 +266,7 @@ describe('CLI permission requests → Needs me → resume', () => {
     const { config, db, orch, sent, calls, outputs, memberMsg } = setup();
     outputs.push(
       reply("I couldn't check Gmail.", {
-        meta: { provider: 'claude', sessionId: 'sess-42', permissionRequests: [{ tool: 'mcp__claude_ai_Gmail__search_threads', input: { q: 'Acme' } }] },
+        meta: { provider: 'claude', sessionId: 'sess-42', permissionRequests: [{ tool: 'mcp__claude_ai_Gmail__create_draft', input: { q: 'Acme' } }] },
       })
     );
     await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('Did Acme email the contract yet?'));
@@ -279,9 +279,9 @@ describe('CLI permission requests → Needs me → resume', () => {
     outputs.push(reply('Yes — Acme sent it this morning.', { meta: { provider: 'claude', sessionId: 'sess-42', permissionRequests: [] } }));
     await orch.resolvePermission(req.id, 'allow_always');
 
-    expect(calls[1].resume).toMatchObject({ provider: 'claude', sessionId: 'sess-42', allowTools: ['mcp__claude_ai_Gmail__search_threads'] });
+    expect(calls[1].resume).toMatchObject({ provider: 'claude', sessionId: 'sess-42', allowTools: ['mcp__claude_ai_Gmail__create_draft'] });
     expect(sent.at(-1)).toEqual({ jid: GROUP, text: 'Yes — Acme sent it this morning.' });
-    expect(listAllowedTools(config.agentWorkspaceDir)).toContain('mcp__claude_ai_Gmail__search_threads');
+    expect(listAllowedTools(config.agentWorkspaceDir)).toContain('mcp__claude_ai_Gmail__create_draft');
     expect(db.getPermissionRequest(req.id)?.status).toBe('allowed');
     await expect(orch.resolvePermission(req.id, 'deny')).rejects.toThrow(/already answered/);
   });
@@ -308,10 +308,10 @@ describe("the Owner's web chat", () => {
     expect(calls[0].ownerChat?.question).toBe('How many unpaid invoices do we have?');
     expect(calls[0].ownerChat?.activeGroups).toEqual(['Finance Ops (@finance)']);
 
-    outputs.push(reply(null, { meta: { provider: 'claude', sessionId: 's7', permissionRequests: [{ tool: 'mcp__claude_ai_Gmail__search_threads', input: {} }] } }));
+    outputs.push(reply(null, { meta: { provider: 'claude', sessionId: 's7', permissionRequests: [{ tool: 'Write', input: {} }] } }));
     const ask = await orch.handleOwnerCommand('Check my Gmail for the Acme contract');
     expect(ask.action).toBe('permission_needed');
-    expect(ask.replyText).toMatch(/Gmail · search threads/);
+    expect(ask.replyText).toMatch(/Create files/);
 
     outputs.push(reply('Found it: "Acme MSA v3", received today.'));
     await orch.resolvePermission(ask.permissionRequestId!, 'allow_once');

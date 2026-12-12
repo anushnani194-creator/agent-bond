@@ -1,0 +1,247 @@
+#!/usr/bin/env bash
+# bond — start, restart and sign in to Agent Bond with one short command.
+#   bond setup     first-time install (dependencies, build, service, `bond` command)
+#   bond start | stop | restart | status | logs
+#   bond open      sign in on this computer (no token typing)
+#   bond phone     QR code to sign in on your phone (same Wi-Fi)
+set -euo pipefail
+
+SERVICE=agent-bond
+ROOT="$(cd "$(dirname "$(readlink -f "${BASH_SOURCE[0]}")")/.." && pwd)"
+ENV_FILE="$ROOT/.env"
+UNIT_DIR="$HOME/.config/systemd/user"
+UNIT_FILE="$UNIT_DIR/$SERVICE.service"
+
+bold=$'\e[1m'; dim=$'\e[2m'; green=$'\e[32m'; red=$'\e[31m'; yellow=$'\e[33m'; reset=$'\e[0m'
+say()  { printf '%s\n' "$*"; }
+ok()   { printf '%s✓%s %s\n' "$green" "$reset" "$*"; }
+warn() { printf '%s!%s %s\n' "$yellow" "$reset" "$*"; }
+die()  { printf '%s✗%s %s\n' "$red" "$reset" "$*" >&2; exit 1; }
+
+env_get() { # value of KEY in .env (empty if missing)
+  [[ -f "$ENV_FILE" ]] || return 0
+  grep -E "^$1=" "$ENV_FILE" | tail -n1 | cut -d= -f2- | tr -d '\r' | sed -e 's/^"//' -e 's/"$//'
+}
+port()  { local p; p="$(env_get WEB_PORT)"; echo "${p:-3100}"; }
+token() { env_get WEB_AUTH_TOKEN; }
+local_url() { echo "http://localhost:$(port)"; }
+lan_ip() { ip -4 -o route get 1.1.1.1 2>/dev/null | grep -oP 'src \K[\d.]+' || hostname -I 2>/dev/null | awk '{print $1}'; }
+
+is_running() { systemctl --user is-active --quiet "$SERVICE"; }
+
+ensure_env() {
+  if [[ ! -f "$ENV_FILE" ]]; then
+    cp "$ROOT/.env.example" "$ENV_FILE"
+    ok "Created .env"
+  fi
+  if [[ -z "$(token)" ]]; then
+    local t="bond_$(head -c 24 /dev/urandom | od -An -tx1 | tr -d ' \n')"
+    if grep -qE '^WEB_AUTH_TOKEN=' "$ENV_FILE"; then
+      sed -i "s|^WEB_AUTH_TOKEN=.*|WEB_AUTH_TOKEN=$t|" "$ENV_FILE"
+    else
+      printf '\nWEB_AUTH_TOKEN=%s\n' "$t" >> "$ENV_FILE"
+    fi
+    chmod 600 "$ENV_FILE"
+    ok "Created a private sign-in token (kept in .env)"
+  fi
+}
+
+needs_build() {
+  [[ -f "$ROOT/dist/index.js" && -f "$ROOT/dist/ui/index.html" ]] || return 0
+  [[ -n "$(find "$ROOT/src" "$ROOT/web" "$ROOT/package.json" -newer "$ROOT/dist/index.js" -type f -print -quit 2>/dev/null)" ]]
+}
+
+build() {
+  if [[ "${1:-}" == "--force" ]] || needs_build; then
+    say "${dim}Building…${reset}"
+    (cd "$ROOT" && npm run build --silent >/tmp/bond-build.log 2>&1) || { tail -n 30 /tmp/bond-build.log; die "Build failed (full log: /tmp/bond-build.log)"; }
+    ok "Built"
+  fi
+}
+
+install_service() {
+  local node_bin; node_bin="$(node -p 'process.execPath')"
+  mkdir -p "$UNIT_DIR"
+  cat > "$UNIT_FILE" <<EOF
+# Created by \`bond setup\` — re-run it after moving the project or changing Node.
+[Unit]
+Description=Agent Bond (WhatsApp AI ops desk)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+WorkingDirectory=$ROOT
+ExecStart=$node_bin dist/index.js
+# Your own PATH, so the service finds the same \`claude\` / \`codex\` (and account) as your terminal.
+Environment="PATH=$(dirname "$node_bin"):$PATH"
+Environment=NODE_ENV=production
+Restart=always
+RestartSec=5
+TimeoutStopSec=15
+
+[Install]
+WantedBy=default.target
+EOF
+  systemctl --user daemon-reload
+  systemctl --user enable "$SERVICE" >/dev/null 2>&1
+  ok "Background service installed (starts with your computer)"
+}
+
+wait_ready() { # wait until the web app answers
+  for _ in $(seq 1 40); do
+    curl -fsS -o /dev/null "$(local_url)/api/status" -H "Authorization: Bearer $(token)" 2>/dev/null && return 0
+    sleep 0.5
+  done
+  return 1
+}
+
+login_link() { # $1 = base URL; prints a one-time sign-in URL
+  local t; t="$(token)"; [[ -n "$t" ]] || die "No sign-in token yet — run: bond setup"
+  is_running || die "Agent Bond isn't running — run: bond start"
+  local path
+  path="$(curl -fsS -X POST "$(local_url)/api/login-link" -H "Authorization: Bearer $t" | node -e 'let s="";process.stdin.on("data",d=>s+=d).on("end",()=>process.stdout.write(JSON.parse(s).path))')" \
+    || die "Couldn't reach Agent Bond at $(local_url)"
+  echo "$1$path"
+}
+
+open_url() {
+  if command -v xdg-open >/dev/null; then xdg-open "$1" >/dev/null 2>&1 &
+  elif command -v open >/dev/null; then open "$1"
+  else say "Open: $1"; fi
+}
+
+cmd_status() {
+  if ! is_running; then
+    say "${bold}Agent Bond${reset}  ${red}● stopped${reset}   start it with: ${bold}bond start${reset}"
+    return
+  fi
+  local json; json="$(curl -fsS "$(local_url)/api/status" -H "Authorization: Bearer $(token)" 2>/dev/null || true)"
+  if [[ -z "$json" ]]; then
+    say "${bold}Agent Bond${reset}  ${yellow}● starting…${reset}"
+    return
+  fi
+  node -e '
+    const s = JSON.parse(process.argv[1]); const [url, lan] = process.argv.slice(2);
+    const g = "\x1b[32m", y = "\x1b[33m", r = "\x1b[31m", d = "\x1b[2m", b = "\x1b[1m", x = "\x1b[0m";
+    const wa = s.whatsapp.enabled === false ? `${d}switched off${x}` : s.whatsapp.status === "connected" ? `${g}connected${x}` : s.whatsapp.status === "qr_ready" ? `${y}scan the QR code in the app${x}` : `${y}${s.whatsapp.status.replace("_", " ")}${x}`;
+    const prov = s.control.provider || "claude"; const cli = s.preflight[prov];
+    const needs = (s.counts.pendingApprovals || 0) + (s.counts.pendingPermissions || 0);
+    console.log(`${b}Agent Bond${x}  ${s.control.masterPaused ? y + "● paused" : g + "● running"}${x}`);
+    console.log(`  WhatsApp   ${wa}`);
+    console.log(`  Brain      ${prov === "codex" ? "Codex" : "Claude"} ${cli && cli.status === "ready" ? g + "ready" : r + (cli ? cli.status.replace("_", " ") : "missing")}${x}`);
+    console.log(`  Groups     ${s.counts.activeGroups} active`);
+    console.log(`  Needs you  ${needs ? y + needs + x : "nothing"}`);
+    console.log(`  Open       ${url}   ${d}phone: ${lan}${x}`);
+  ' "$json" "$(local_url)" "http://$(lan_ip):$(port)"
+  awake_line
+}
+
+awake_json() { # $1 = optional JSON body to change it
+  if [[ -n "${1:-}" ]]; then
+    curl -fsS -X POST "$(local_url)/api/system/awake" -H "Authorization: Bearer $(token)" -H 'Content-Type: application/json' -d "$1"
+  else
+    curl -fsS "$(local_url)/api/system/awake" -H "Authorization: Bearer $(token)"
+  fi
+}
+
+awake_line() { # one line: is the laptop being kept awake?
+  local json; json="$(awake_json "${1:-}" 2>/dev/null || true)"
+  [[ -n "$json" ]] || return 0
+  node -e '
+    const s = JSON.parse(process.argv[1]); const g = "\x1b[32m", y = "\x1b[33m", d = "\x1b[2m", x = "\x1b[0m";
+    const bat = s.battery ? ` ${d}· battery ${s.battery.percent}%${s.battery.charging ? " charging" : ""}${x}` : "";
+    console.log(`  Laptop     ${s.holding ? g + "kept awake" + x + " (lid close / idle won’t sleep)" : y + "may sleep" + x + ` — ${s.reason}`}${bat}`);
+  ' "$json"
+}
+
+cmd_awake() {
+  is_running || die "Agent Bond isn't running — run: bond start"
+  case "${1:-status}" in
+    on)  awake_line '{"enabled":true}' ;;
+    off) awake_line '{"enabled":false}' ;;
+    status) awake_line ;;
+    *) die "Use: bond awake on | off | status" ;;
+  esac
+}
+
+cmd_help() {
+  cat <<EOF
+${bold}bond${reset} — Agent Bond in one command
+
+  ${bold}bond open${reset}       Open the app, signed in (no token to type)
+  ${bold}bond phone${reset}      Show a QR code to sign in on your phone (same Wi-Fi)
+  ${bold}bond status${reset}     Is it running? WhatsApp, brain, what needs you
+  ${bold}bond restart${reset}    Rebuild if the code changed, then restart
+  ${bold}bond start${reset}      Start in the background
+  ${bold}bond stop${reset}       Stop it
+  ${bold}bond logs${reset}       Follow the live log (Ctrl+C to leave)
+  ${bold}bond awake${reset} on|off  Keep the laptop from sleeping while the agent runs (on by default)
+  ${bold}bond setup${reset}      First-time install (or repair)
+
+  ${dim}Sign-in links work once, for 5 minutes. Browsers stay signed in for 30 days.${reset}
+EOF
+}
+
+case "${1:-help}" in
+  setup)
+    command -v node >/dev/null || die "Node.js 22+ is needed first"
+    say "${bold}Setting up Agent Bond${reset}"
+    (cd "$ROOT" && [[ -d node_modules ]] || npm install --silent) && ok "Dependencies installed"
+    ensure_env
+    build --force
+    install_service
+    mkdir -p "$HOME/.local/bin"
+    ln -sf "$ROOT/bin/bond" "$HOME/.local/bin/bond"
+    ok "The ${bold}bond${reset} command is ready"
+    if ! loginctl show-user "$USER" -p Linger 2>/dev/null | grep -q yes; then
+      warn "Optional: keep it running while you're logged out → ${bold}loginctl enable-linger $USER${reset}"
+    fi
+    systemctl --user restart "$SERVICE"
+    wait_ready && ok "Running at $(local_url)" || warn "Still starting — check: bond logs"
+    say ""
+    say "Next: ${bold}bond open${reset} to sign in, then scan the WhatsApp QR code in the app."
+    ;;
+  start)
+    [[ -f "$UNIT_FILE" ]] || die "Not installed yet — run: bond setup"
+    build
+    systemctl --user start "$SERVICE"
+    wait_ready && ok "Running at $(local_url)" || warn "Still starting — check: bond logs"
+    ;;
+  stop)
+    systemctl --user stop "$SERVICE" && ok "Stopped"
+    ;;
+  restart)
+    [[ -f "$UNIT_FILE" ]] || die "Not installed yet — run: bond setup"
+    build "${2:-}"
+    systemctl --user restart "$SERVICE"
+    wait_ready && ok "Restarted — $(local_url)  ${dim}(WhatsApp reconnects in a few seconds)${reset}" || warn "Still starting — check: bond logs"
+    ;;
+  status)
+    cmd_status
+    ;;
+  logs)
+    journalctl --user -u "$SERVICE" -f -n 50 --output=cat
+    ;;
+  open)
+    url="$(login_link "$(local_url)")"
+    open_url "$url"
+    ok "Opening Agent Bond — you're signed in for 30 days on this browser"
+    ;;
+  phone)
+    ip="$(lan_ip)"; [[ -n "$ip" ]] || die "Not connected to a network"
+    url="$(login_link "http://$ip:$(port)")"
+    say "Scan with your phone's camera (same Wi-Fi). Works once, for 5 minutes:"
+    (cd "$ROOT" && node -e 'require("qrcode-terminal").generate(process.argv[1], { small: true })' "$url")
+    say "${dim}or open: $url${reset}"
+    ;;
+  awake)
+    cmd_awake "${2:-status}"
+    ;;
+  help|-h|--help)
+    cmd_help
+    ;;
+  *)
+    warn "Unknown command: $1"; cmd_help; exit 1
+    ;;
+esac

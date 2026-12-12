@@ -19,6 +19,26 @@ const MIME_TO_EXT: Record<string, { ext: string; mediaType: MediaType }> = {
     ext: '.xlsx',
     mediaType: 'document',
   },
+  'image/gif': { ext: '.gif', mediaType: 'image' },
+  'image/heic': { ext: '.heic', mediaType: 'image' },
+  'audio/aac': { ext: '.aac', mediaType: 'audio' },
+  'audio/x-m4a': { ext: '.m4a', mediaType: 'audio' },
+  'audio/webm': { ext: '.webm', mediaType: 'audio' },
+  'video/mp4': { ext: '.mp4', mediaType: 'document' },
+  'video/quicktime': { ext: '.mov', mediaType: 'document' },
+  'video/webm': { ext: '.webm', mediaType: 'document' },
+  'application/vnd.ms-excel': { ext: '.xls', mediaType: 'document' },
+  'application/vnd.oasis.opendocument.spreadsheet': { ext: '.ods', mediaType: 'document' },
+  'application/msword': { ext: '.doc', mediaType: 'document' },
+  'application/vnd.openxmlformats-officedocument.wordprocessingml.document': { ext: '.docx', mediaType: 'document' },
+  'application/vnd.oasis.opendocument.text': { ext: '.odt', mediaType: 'document' },
+  'application/rtf': { ext: '.rtf', mediaType: 'document' },
+  'application/vnd.ms-powerpoint': { ext: '.ppt', mediaType: 'document' },
+  'application/vnd.openxmlformats-officedocument.presentationml.presentation': { ext: '.pptx', mediaType: 'document' },
+  'text/plain': { ext: '.txt', mediaType: 'document' },
+  'text/markdown': { ext: '.md', mediaType: 'document' },
+  'application/json': { ext: '.json', mediaType: 'document' },
+  'application/zip': { ext: '.zip', mediaType: 'document' },
 };
 
 export interface SavedAttachment {
@@ -56,7 +76,12 @@ export function resolveMimeInfo(
       return { ...info, normalizedMime: mime };
     }
   }
-  return null;
+  // Anything else is still kept as a document, so the agent can look at it.
+  const fallbackMime = baseMime || 'application/octet-stream';
+  const top = fallbackMime.split('/')[0];
+  const safeExt = /^\.[a-z0-9]{1,8}$/.test(ext) ? ext : '.bin';
+  if (!fileName && !baseMime) return null;
+  return { ext: safeExt, mediaType: top === 'image' ? 'image' : top === 'audio' ? 'audio' : 'document', normalizedMime: fallbackMime };
 }
 
 export function saveAttachmentBuffer(input: {

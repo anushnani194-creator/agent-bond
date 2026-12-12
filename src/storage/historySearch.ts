@@ -134,3 +134,35 @@ export function searchAllActiveGroupsForOwner(
   }
   return allHits.slice(0, limit);
 }
+
+const STOP = new Set(
+  'the and for that this with what when where have from your you are was were did does about there their them they then than into just like make made need want please could would should will shall can how why who which also some more most much many any all our out its it\'s i\'m dont don\'t yes okay ok last night yesterday today earlier before again'.split(' ')
+);
+
+/**
+ * Earlier messages in the Owner's private chat that share words with a new question — so details
+ * given hours or days ago (a customer, an amount) are in front of the agent, not forgotten.
+ */
+export function searchOwnerChat(db: BondDatabase, rawQuery: string, opts: { skipLatest?: number; limit?: number } = {}): HistorySearchHit[] {
+  const terms = [...new Set(rawQuery.toLowerCase().match(/[\p{L}\p{N}]{3,}/gu) ?? [])].filter((t) => !STOP.has(t));
+  if (terms.length === 0) return [];
+  const all = db.listOwnerChat(2000);
+  const older = all.slice(0, Math.max(0, all.length - (opts.skipLatest ?? 0)));
+  const scored = older
+    .map((c) => {
+      const text = c.text.toLowerCase();
+      const score = terms.reduce((n, t) => n + (text.includes(t) ? 1 : 0), 0);
+      return { c, score };
+    })
+    .filter((x) => x.score > 0 && !/^I need your OK/.test(x.c.text))
+    .sort((a, b) => b.score - a.score || b.c.createdMs - a.c.createdMs)
+    .slice(0, opts.limit ?? 8)
+    .sort((a, b) => a.c.createdMs - b.c.createdMs);
+  return scored.map(({ c }) => ({
+    source: 'private_chat',
+    id: c.id,
+    timestamp: new Date(c.createdMs).toISOString(),
+    sender: c.role === 'owner' ? 'Owner' : 'You',
+    snippet: c.text.length > 500 ? `${c.text.slice(0, 500)}…` : c.text,
+  })) as unknown as HistorySearchHit[];
+}

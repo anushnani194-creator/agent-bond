@@ -1,10 +1,13 @@
+import path from 'node:path';
+import fs from 'node:fs';
 import { EventEmitter } from 'node:events';
 import type { AgentProvider, RuntimeControlPlane } from '../control/runtimeState.js';
 import { resolveOwnerAtCommand } from '../control/targetResolver.js';
 import { saveAttachmentBuffer } from '../media/downloader.js';
-import { transcribeVoiceNote, type TranscriberOptions } from '../media/transcriber.js';
+import { makeTextVersion } from '../media/convert.js';
+import type { TranscriberOptions } from '../media/transcriber.js';
 import type { BondDatabase, PermissionRequestRecord } from '../storage/db.js';
-import { searchAllActiveGroupsForOwner, searchGroupHistory } from '../storage/historySearch.js';
+import { searchAllActiveGroupsForOwner, searchOwnerChat, searchGroupHistory } from '../storage/historySearch.js';
 import type {
   ActivityLogRecord,
   AppConfig,
@@ -24,7 +27,9 @@ import {
 } from '../whatsapp/gateway.js';
 import { HumanResponder } from '../whatsapp/responder.js';
 import { allowTools, describeTool } from './agentSettings.js';
-import type { AgentBrain, AgentResult, AgentRunContext } from './brain.js';
+import { isAutoAllowedInPrivate, readPolicy, rememberTools, taskAllowedTools } from './toolPolicy.js';
+import { addFollowUps, closeFollowUps, listFollowUps, logProactive, recentProactive, setTrusted, trustedSender, listTrusted } from './proactive.js';
+import { isRateLimitError, limitResetAt, type AgentBrain, type AgentResult, type AgentRunContext } from './brain.js';
 import { SequentialQueue } from './queue.js';
 import { triageGroupMessage } from './triage.js';
 
@@ -48,12 +53,34 @@ export interface OwnerCommandResult {
   approvalId?: number;
   /** Set when the agent needs the Owner's OK to use a tool before it can answer. */
   permissionRequestId?: number;
+  /** Files the agent made (paths inside its folder, e.g. work/invoice-001.pdf). */
+  files?: string[];
 }
+
+/** Owner-attached files for a private question. */
+export interface OwnerAttachment {
+  name: string;
+  path: string;
+  mime: string;
+  textPath?: string | null;
+  note?: string | null;
+}
+
+/** Light messages ("hi", "thanks", "ok") go to a small, cheap model — they don't need the big one. */
+export function isSmallTalk(text: string): boolean {
+  const t = text.replace(/@\S+/g, '').trim().toLowerCase();
+  if (!t || t.length > 40) return false;
+  return /^(hi+|hey+|hello+|hlo+|yo|sup|good (morning|afternoon|evening|night)|gm|gn|thanks?( you)?|thank u|thx|ty|ok(ay)?|cool|great|nice|bro|how (r|are) (u|you)\??|how's it going\??|👍|🙏|😊|👋)[\s!.?😊👍🙏👋]*$/.test(t);
+}
+
+const SESSION_IDLE_MS = 3 * 60 * 60_000;
+const SESSION_MAX_TURNS = 30
 
 /** Approval reason marking a web-chat @group draft (shown inline in Chat, not in Needs me). */
 export const OWNER_PREVIEW_REASON = 'Owner command preview';
 
-export type PermissionDecision = 'allow_once' | 'allow_always' | 'deny';
+/** allow_task: allow it and anything else the same job needs (incl. send/money) for this one run. */
+export type PermissionDecision = 'allow_once' | 'allow_task' | 'allow_always' | 'deny';
 
 interface BurstBufferEntry {
   timer: NodeJS.Timeout;
@@ -407,18 +434,14 @@ export class AgentOrchestrator extends EventEmitter {
         attachmentHash = savedAtt.sha256;
         mediaType = savedAtt.mediaType;
 
-        if (mediaType === 'audio') {
-          const stt = await transcribeVoiceNote(attachmentPath, this.deps.getTranscriberOptions());
-          if (stt.ok && stt.transcript) {
-            transcript = stt.transcript;
-            this.log('info', 'voice', `Transcribed voice note via ${stt.engine}.`, {
-              sender: msg.senderName,
-              chars: transcript.length,
-            });
-          } else {
-            this.log('warn', 'voice', `Voice note transcription unavailable: ${stt.error}`, {
-              sender: msg.senderName,
-            });
+        if (mediaType !== 'image') {
+          // A readable text version next to the file: Excel → text, Word → text, voice/video → transcript.
+          const tv = await makeTextVersion(attachmentPath, attachmentMime ?? '', this.deps.getTranscriberOptions());
+          if (tv.transcript) {
+            transcript = tv.transcript;
+            this.log('info', 'voice', `Transcribed a voice note from ${msg.senderName}.`, { chars: transcript.length });
+          } else if (tv.note) {
+            this.log('warn', 'media', `${msg.senderName}'s file: ${tv.note}`);
           }
         }
       } catch (err) {
@@ -461,7 +484,233 @@ export class AgentOrchestrator extends EventEmitter {
       groupTone: group?.toneInstructions || undefined,
       ownerInstruction: opts.ownerInstruction,
       directlyAddressed: opts.directlyAddressed,
+      trust: message.role === 'owner' || opts.ownerInstruction ? 'owner' : 'group',
+      trustedSender: message.role !== 'owner' ? trustedSender(this.deps.db, message.senderJid)?.name ?? (undefined as string | undefined) : undefined,
+      model: !opts.ownerInstruction && !message.attachmentPath && isSmallTalk(message.body) ? 'haiku' : undefined,
     };
+  }
+
+  // ------------------------------------------------------------------ conversation memory (CLI sessions)
+
+  /**
+   * Each conversation (your private chat, each group) keeps one CLI session for a few hours, so the
+   * agent remembers what was said and what it did. A fresh one starts after 3 quiet hours, each
+   * new day, or after 30 turns.
+   */
+  private threadSession(thread: string): string | undefined {
+    try {
+      const s = JSON.parse(this.deps.db.getSetting(`session:${thread}`) ?? 'null') as { id: string; atMs: number; turns: number; day: string } | null;
+      if (!s) return undefined;
+      if (Date.now() - s.atMs > SESSION_IDLE_MS || s.day !== new Date().toDateString() || s.turns >= SESSION_MAX_TURNS) return undefined;
+      return s.id;
+    } catch {
+      return undefined;
+    }
+  }
+
+  private saveThreadSession(thread: string, output: AgentResult): void {
+    if (output.meta?.provider !== 'claude' || !output.meta.sessionId) return;
+    let turns = 1;
+    try {
+      const prev = JSON.parse(this.deps.db.getSetting(`session:${thread}`) ?? 'null') as { id: string; turns: number } | null;
+      if (prev?.id === output.meta.sessionId) turns = prev.turns + 1;
+    } catch {
+      /* start over */
+    }
+    this.deps.db.setSetting(`session:${thread}`, JSON.stringify({ id: output.meta.sessionId, atMs: Date.now(), turns, day: new Date().toDateString() }));
+  }
+
+  public forgetThread(thread: string): void {
+    this.deps.db.setSetting(`session:${thread}`, 'null');
+  }
+
+  /**
+   * Runs the brain. In private runs, a refused *read* on an enabled business connector is granted
+   * straight away (and remembered), so the Owner is only asked about real actions.
+   */
+  private async runBrain(context: AgentRunContext, thread?: string): Promise<AgentResult> {
+    if (thread && !context.resume && !context.continueSession) {
+      const id = this.threadSession(thread);
+      if (id) context = { ...context, continueSession: id };
+    }
+    if (!context.resume && !context.followUps) context = { ...context, followUps: this.followUpsFor(context) };
+    let output: AgentResult;
+    try {
+      try {
+        output = await this.deps.brain.run(context);
+      } catch (err) {
+        if (!context.continueSession || isRateLimitError(err)) throw err;
+        // The old session couldn't be continued — start a fresh one.
+        if (thread) this.forgetThread(thread);
+        context = { ...context, continueSession: undefined };
+        output = await this.deps.brain.run(context);
+      }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err);
+      if (/not logged in|please run \/login|\/login|invalid api key|authentication_error|oauth token.*(expired|revoked)|credit balance is too low/i.test(msg)) {
+        this.alert('claude_auth', 'Claude is signed out on this computer, so I can\'t answer anyone. Open a terminal, run `claude`, type /login, then `bond restart`.');
+      }
+      throw err;
+    }
+    output = await this.autoAllowInPrivate(context, output);
+    if (thread) this.saveThreadSession(thread, output);
+    this.captureFollowUps(context, output);
+    return output;
+  }
+
+  // ------------------------------------------------------------------ follow-ups, proactive runs, alerts
+
+  /** The follow-ups to show the agent: all of them privately; this group's in a group. */
+  private followUpsFor(context: AgentRunContext): AgentRunContext['followUps'] {
+    const groupJid = context.ownerChat ? null : context.message?.groupJid ?? null;
+    const subject = (jid: string | null) => (jid ? this.deps.db.getSyncedGroup(jid)?.subject ?? 'a group' : 'tell the Owner');
+    return listFollowUps(this.deps.db)
+      .filter((f) => context.trust === 'owner' || f.groupJid === groupJid)
+      .slice(0, 30)
+      .map((f) => ({ id: f.id, at: new Date(f.atIso).toLocaleString('en-IN', { dateStyle: 'medium', timeStyle: 'short' }), about: f.about, where: subject(f.groupJid) }));
+  }
+
+  private captureFollowUps(context: AgentRunContext, output: AgentResult): void {
+    const db = this.deps.db;
+    const here = context.ownerChat ? null : context.message?.groupJid ?? null;
+    const cancel = (output.cancel_follow_ups ?? []).filter((id) => context.trust === 'owner' || listFollowUps(db).some((f) => f.id === id && f.groupJid === here));
+    if (cancel.length) closeFollowUps(db, cancel, 'done');
+    const items = (output.follow_ups ?? []).map((f) => {
+      const g = (f.group ?? '').trim().replace(/^@/, '');
+      let groupJid: string | null = null;
+      if (g && /^(here|this|this group)$/i.test(g)) groupJid = here;
+      else if (g) groupJid = db.listSyncedGroups(true).find((x) => x.handle.toLowerCase() === g.toLowerCase() || x.subject.toLowerCase() === g.toLowerCase())?.jid ?? here;
+      return { at: f.at, about: f.about, groupJid };
+    });
+    const added = addFollowUps(db, items, context.trust === 'owner' && !here ? 'owner' : `group:${here ?? ''}`);
+    for (const f of added) this.log('info', 'follow_up', `I'll check on this ${new Date(f.atIso).toLocaleString()}: ${f.about}`);
+    if (added.length || cancel.length) this.emit('follow_ups_changed');
+  }
+
+  /**
+   * The agent's own initiative (a routine, a follow-up): an Owner-trust run whose answer goes to the
+   * Owner's chat and WhatsApp — only when there is something worth saying.
+   */
+  public async runProactive(name: string, instructions: string, opts: { model?: string; always?: boolean; routineId?: string } = {}): Promise<'sent' | 'quiet' | 'permission' | 'paused'> {
+    if (this.runtimeState.isMasterPaused()) return 'paused';
+    const db = this.deps.db;
+    const recent = recentProactive(db).filter((r) => Date.now() - r.atMs < 3 * 86_400_000).slice(-8);
+    const waiting = [
+      ...db.listApprovals('pending', 20).map((a) => `- Reply waiting for approval in ${db.getSyncedGroup(a.groupJid)?.subject ?? 'a group'} (to ${a.senderName}): ${a.draftReply.slice(0, 120)}`),
+      ...db.listPermissionRequests('pending', 20).map((p) => `- Waiting for permission to use ${[...new Set(p.tools.map((t) => describeTool(t.tool)))].join(', ')}`),
+    ];
+    const question = [
+      `[Not a message from the Owner — this is your own routine: ${name}. You are reaching out to them first.]`,
+      instructions,
+      '',
+      'Waiting for the Owner right now:',
+      ...(waiting.length ? waiting : ['(nothing)']),
+      '',
+      'What you already told the Owner recently (never repeat it unless something changed):',
+      ...(recent.length ? recent.map((r) => `- ${new Date(r.atMs).toLocaleString()} (${r.routine}): ${r.text}`) : ['(nothing)']),
+      '',
+      'group_reply is sent to the Owner on WhatsApp as a message from you: write it like a teammate texting — short, specific, no headings.',
+      opts.always ? 'Always reply (should_reply: true).' : 'If nothing is worth their attention, set should_reply: false and group_reply: null — silence is better than noise.',
+    ].join('\n');
+    const output = await this.runBrain({
+      ...this.emptyContext(),
+      trust: 'owner',
+      model: opts.model,
+      ownerChat: { question, activeGroups: db.listSyncedGroups(true).map((g) => `${g.subject} (@${g.handle})`), recentChat: [] },
+    });
+    if ((output.meta?.permissionRequests.length ?? 0) > 0 && output.meta?.sessionId) {
+      const req = this.createPermissionRequest(output, 'owner_chat', {});
+      this.addOwnerChatMessage(`${name}: ${this.permissionAskText(req)}`, { permissionRequestId: req.id, source: 'proactive', routine: name });
+      this.emit('proactive_permission', req.id);
+      return 'permission';
+    }
+    const text = (output.group_reply ?? '').trim();
+    if (!output.should_reply || !text) {
+      this.log('info', 'proactive', `${name}: nothing worth telling you.`);
+      return 'quiet';
+    }
+    const files = this.agentFiles(output);
+    logProactive(db, name, text);
+    this.addOwnerChatMessage(text, { ok: true, source: 'proactive', routine: name, ...(files.length ? { files } : {}) });
+    this.log('info', 'proactive', `${name}: sent you a message.`);
+    return 'sent';
+  }
+
+  /** Checks on something in a group (a follow-up the agent set), with the usual reply rules. */
+  public async followUpInGroup(groupJid: string, instruction: string): Promise<void> {
+    const group = this.deps.db.getSyncedGroup(groupJid);
+    if (!group) return;
+    const message = this.deps.db.insertMessage({
+      waMessageId: `followup-${Date.now()}`,
+      groupJid,
+      senderJid: this.deps.transport.getOwnJid() ?? 'owner@s.whatsapp.net',
+      senderName: 'Owner',
+      role: 'owner',
+      mediaType: 'text',
+      body: `[Follow-up] ${instruction}`,
+      timestampMs: Date.now(),
+    });
+    const task = this.deps.db.createTask({ messageId: message.id, waMessageId: message.waMessageId, groupJid, status: 'queued' });
+    await this.queue.enqueue(`followup-task-${task.id}`, () => this.processTask(task.id, message, { group, ownerInstruction: instruction }));
+  }
+
+  /** Something is broken that the Owner must know about (once every 6 hours per kind). */
+  public alert(kind: string, text: string): void {
+    const key = `alert_last:${kind}`;
+    if (Date.now() - Number(this.deps.db.getSetting(key) ?? 0) < 6 * 3600_000) return;
+    this.deps.db.setSetting(key, String(Date.now()));
+    this.log('error', 'alert', text);
+    this.emit('alert', { kind, text });
+  }
+
+  public clearAlert(kind: string): void {
+    this.deps.db.setSetting(`alert_last:${kind}`, '0');
+  }
+
+  /** "#trust Sai" — find the contact and mark them trusted (or not). */
+  public trustPerson(query: string, trusted: boolean): { ok: boolean; text: string } {
+    const q = query.trim().replace(/^@/, '');
+    if (!q) return { ok: false, text: 'Who? e.g. *#trust Sai*' };
+    if (!trusted) {
+      const p = listTrusted(this.deps.db).find((x) => x.name.toLowerCase().includes(q.toLowerCase()) || x.phone.endsWith(q.replace(/\D/g, '') || '#'));
+      if (!p) return { ok: false, text: `${q} isn't on the trusted list.` };
+      setTrusted(this.deps.db, p, false);
+      return { ok: true, text: `${p.name} is no longer trusted — their requests ask you again.` };
+    }
+    const matches = this.deps.db.searchSyncedContacts(q, 6);
+    const exact = matches.filter((c) => [c.displayName, c.pushName, c.handle].some((n) => (n ?? '').toLowerCase() === q.toLowerCase()));
+    const pick = exact.length === 1 ? exact[0] : matches.length === 1 ? matches[0] : null;
+    if (!pick) {
+      return matches.length
+        ? { ok: false, text: `Which one? ${matches.map((c) => `${c.displayName || c.pushName || c.phone} (${c.phone})`).join(', ')}` }
+        : { ok: false, text: `I don't know anyone called ${q} yet. Sync your groups first.` };
+    }
+    const name = pick.displayName || pick.pushName || pick.phone;
+    setTrusted(this.deps.db, { jid: pick.jid, name, phone: pick.phone }, true);
+    return { ok: true, text: `${name} is now trusted: I'll look things up and make drafts for them without asking you. Money, sending email, sharing and deleting still come to you.` };
+  }
+
+  private async autoAllowInPrivate(context: AgentRunContext, output: AgentResult): Promise<AgentResult> {
+    const ws = this.deps.config.agentWorkspaceDir;
+    for (let round = 0; round < 3; round++) {
+      const denied = output.meta?.permissionRequests ?? [];
+      rememberTools(ws, denied.map((d) => d.tool));
+      if ((context.trust !== 'owner' && !context.trustedSender) || denied.length === 0 || !output.meta?.sessionId || output.meta.provider !== 'claude') return output;
+      const policy = readPolicy(ws);
+      if (!denied.every((d) => isAutoAllowedInPrivate(policy, d.tool))) return output;
+      const tools = [...new Set(denied.map((d) => d.tool))];
+      this.log('info', 'permission', `Used ${tools.map(describeTool).join(', ')} without asking (fine in your private chats).`);
+      output = await this.deps.brain.run({
+        ...context,
+        resume: {
+          provider: 'claude',
+          sessionId: output.meta.sessionId,
+          allowTools: tools,
+          note: `Allowed: ${tools.map(describeTool).join(', ')}. Use it now to finish, then return the final JSON.`,
+        },
+      });
+    }
+    return output;
   }
 
   private async processTask(taskId: number, message: GroupMessageRecord, opts: TaskOptions = {}): Promise<void> {
@@ -488,6 +737,10 @@ export class AgentOrchestrator extends EventEmitter {
       const output = await this.runWithTyping(message.groupJid, this.buildGroupContext(message, group, opts));
       await this.handleGroupResult(taskId, message, group, output, opts, ack);
     } catch (err) {
+      if (isRateLimitError(err)) {
+        await this.holdUntilLimitResets(taskId, message, group, opts, ack, err);
+        return;
+      }
       ack.cancel();
       const errMsg = err instanceof Error ? err.message : String(err);
       this.finishTask(taskId, 'failed', { errorMessage: errMsg });
@@ -499,7 +752,7 @@ export class AgentOrchestrator extends EventEmitter {
   private async runWithTyping(groupJid: string, context: AgentRunContext): Promise<AgentResult> {
     const typing = this.deps.config.sendTypingIndicator ? this.responder.startThinkingIndicator(groupJid) : null;
     try {
-      return await this.deps.brain.run(context);
+      return await this.runBrain(context, `group:${groupJid}`);
     } finally {
       await typing?.stop();
     }
@@ -570,6 +823,7 @@ export class AgentOrchestrator extends EventEmitter {
         quotedWaMessageId: message.role === 'member' ? message.waMessageId : undefined,
         sendTypingIndicator: this.deps.config.sendTypingIndicator,
       });
+      await this.sendFilesToGroup(message.groupJid, this.agentFiles(output));
       if (doc) this.deps.db.updateDocumentStatus(doc.id, 'auto_approved');
       this.finishTask(taskId, 'completed', { groupReply: reply, finalReplySent: true, internalNotes: output.internal_notes, skillUsed: output.skill_used });
       await this.deps.onDataChanged?.();
@@ -589,6 +843,8 @@ export class AgentOrchestrator extends EventEmitter {
       plannedActions: [],
       extractedDoc: output.extracted_document,
     });
+    const draftFiles = this.agentFiles(output);
+    if (draftFiles.length) this.deps.db.setSetting(`approval_files:${approval.id}`, JSON.stringify(draftFiles));
     if (doc) this.deps.db.updateDocumentStatus(doc.id, 'pending_approval');
     if (ownerAlreadyReplied) this.deps.db.markPendingApprovalsOwnerReplied(message.groupJid);
     if (!ownerAlreadyReplied && !opts.forceApproval) await ack.triggerNow();
@@ -621,6 +877,158 @@ export class AgentOrchestrator extends EventEmitter {
     return sig && !clean.endsWith(sig) ? `${clean}\n${sig}` : clean;
   }
 
+  // ------------------------------------------------------------------ out of Claude (plan usage limit)
+
+  private limitUntilMs = 0;
+  private limitTimer: NodeJS.Timeout | null = null;
+  /** Newest waiting message per group — answered once the limit resets (it sees the earlier ones as history). */
+  private readonly heldByGroup = new Map<string, { taskId: number; message: GroupMessageRecord; opts: TaskOptions }>();
+  private readonly heldNoticeSent = new Set<string>();
+
+  /**
+   * The CLI's plan limit is used up. Instead of going silent: tell the group once that a reply is
+   * coming, tell the Owner when it resets, and answer automatically right after the reset.
+   */
+  private async holdUntilLimitResets(
+    taskId: number,
+    message: GroupMessageRecord,
+    group: SyncedGroupRecord | null,
+    opts: TaskOptions,
+    ack: AckHandle,
+    err: unknown
+  ): Promise<void> {
+    const until = limitResetAt(err);
+    const newWindow = until !== this.limitUntilMs;
+    if (newWindow) this.heldNoticeSent.clear();
+    this.limitUntilMs = until;
+
+    const previous = this.heldByGroup.get(message.groupJid);
+    if (previous && previous.taskId !== taskId) {
+      this.finishTask(previous.taskId, 'ignored', { internalNotes: 'Answered together with a later message after the usage limit reset.' });
+    }
+    this.heldByGroup.set(message.groupJid, { taskId, message, opts });
+    this.saveHeld();
+    const at = new Date(until).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+    this.deps.db.updateTask(taskId, { status: 'queued', internalNotes: `Waiting for the usage limit to reset (${at}).` });
+
+    // Members hear once that a reply is coming; the Owner's own instructions don't need it.
+    if (message.role === 'member' && !this.heldNoticeSent.has(message.groupJid)) {
+      this.heldNoticeSent.add(message.groupJid);
+      await ack.triggerNow();
+    } else {
+      ack.cancel();
+    }
+
+    if (newWindow) {
+      const groups = [...this.heldByGroup.values()].map((h) => this.deps.db.getSyncedGroup(h.message.groupJid)?.subject ?? 'a group');
+      this.log('warn', 'agent', `Claude's usage limit is reached until ${at}. Messages will be answered then.`);
+      this.emit('agent_limited', { untilMs: until, groups });
+    }
+
+    if (this.limitTimer) clearTimeout(this.limitTimer);
+    this.limitTimer = setTimeout(() => void this.answerHeldMessages(), Math.max(0, until - Date.now()) + 60_000);
+    this.limitTimer.unref?.();
+  }
+
+  /** Held messages are saved, so a restart during the limit doesn't lose them. */
+  private saveHeld(): void {
+    const items = [...this.heldByGroup.values()].map((h) => ({
+      taskId: h.taskId,
+      messageId: h.message.id,
+      directlyAddressed: !!h.opts.directlyAddressed,
+    }));
+    this.deps.db.setSetting('held_until_limit', JSON.stringify({ untilMs: this.limitUntilMs, items }));
+  }
+
+  /** After a restart: answer messages that were waiting for the usage limit to reset. */
+  public restoreHeldMessages(): void {
+    let saved: { untilMs: number; items: Array<{ taskId: number; messageId: number; directlyAddressed: boolean }> } | null = null;
+    try {
+      saved = JSON.parse(this.deps.db.getSetting('held_until_limit') ?? 'null');
+    } catch {
+      saved = null;
+    }
+    if (!saved?.items?.length) return;
+    for (const it of saved.items) {
+      const message = this.deps.db.getMessageById(it.messageId);
+      if (!message) continue;
+      this.heldByGroup.set(message.groupJid, { taskId: it.taskId, message, opts: { directlyAddressed: it.directlyAddressed } });
+    }
+    this.limitUntilMs = saved.untilMs;
+    if (this.limitTimer) clearTimeout(this.limitTimer);
+    this.limitTimer = setTimeout(() => void this.answerHeldMessages(), Math.max(0, saved.untilMs - Date.now()) + 60_000);
+    this.limitTimer.unref?.();
+  }
+
+  private async answerHeldMessages(): Promise<void> {
+    this.limitTimer = null;
+    const held = [...this.heldByGroup.values()];
+    this.heldByGroup.clear();
+    this.deps.db.setSetting('held_until_limit', 'null');
+    if (held.length === 0) return;
+    this.log('info', 'agent', `Usage limit reset — answering ${held.length} waiting conversation${held.length > 1 ? 's' : ''}.`);
+    for (const h of held) {
+      await this.queue.enqueue(`held-${h.taskId}`, () => this.processTask(h.taskId, h.message, h.opts));
+    }
+  }
+
+  // ------------------------------------------------------------------ the daily journal
+
+  private journalTimer: NodeJS.Timeout | null = null;
+
+  /** Every night at 23:50 the agent writes the day into memory/journal/ and updates its memory. */
+  public startJournal(hour = 23, minute = 50): void {
+    const next = new Date();
+    next.setHours(hour, minute, 0, 0);
+    if (next.getTime() <= Date.now()) next.setDate(next.getDate() + 1);
+    if (this.journalTimer) clearTimeout(this.journalTimer);
+    this.journalTimer = setTimeout(() => {
+      void this.writeJournal().finally(() => this.startJournal(hour, minute));
+    }, next.getTime() - Date.now());
+    this.journalTimer.unref?.();
+  }
+
+  public stopJournal(): void {
+    if (this.journalTimer) clearTimeout(this.journalTimer);
+    this.journalTimer = null;
+  }
+
+  public async writeJournal(day = new Date()): Promise<boolean> {
+    const pad = (n: number) => String(n).padStart(2, '0');
+    const date = `${day.getFullYear()}-${pad(day.getMonth() + 1)}-${pad(day.getDate())}`;
+    if (this.deps.db.getSetting('journal_last') === date) return false;
+    const start = new Date(day);
+    start.setHours(0, 0, 0, 0);
+    const busy =
+      this.deps.db.listOwnerChat(400).some((c) => c.createdMs >= start.getTime()) ||
+      this.deps.db.listSyncedGroups(true).some((g) => this.deps.db.getRecentMessages(g.jid, 1).some((m) => m.timestampMs >= start.getTime()));
+    if (!busy) return false;
+    try {
+      await this.runBrain({
+        ...this.emptyContext(),
+        trust: 'owner',
+        model: 'haiku',
+        ownerChat: {
+          question: [
+            `End of day ${date}. Write your journal — this is for you, nobody reads it as a chat.`,
+            `1. Run \`tools/history day ${date}\` and \`tools/history did --days 1\`.`,
+            `2. Write memory/journal/${date}.md: who asked what, what you did, what is still open (with names and amounts), anything to follow up tomorrow. Short bullet points.`,
+            '3. Add lasting facts you learned today (customers, prices, people, preferences, decisions) to the right memory/*.md file, without duplicates.',
+            'Then reply with one line saying what you wrote.',
+          ].join('\n'),
+          activeGroups: this.deps.db.listSyncedGroups(true).map((g) => g.subject),
+          recentChat: [],
+        },
+      });
+      this.deps.db.setSetting('journal_last', date);
+      this.log('info', 'memory', `Wrote the journal for ${date}.`);
+      return true;
+    } catch (err) {
+      this.log('warn', 'memory', `Could not write today's journal: ${err instanceof Error ? err.message : String(err)}`);
+      return false;
+    }
+  }
+
   // ------------------------------------------------------------------ permission requests (CLI-native)
 
   private createPermissionRequest(
@@ -642,6 +1050,16 @@ export class AgentOrchestrator extends EventEmitter {
     this.log('warn', 'permission', `The agent wants to use ${[...new Set(tools.map((t) => describeTool(t.tool)))].join(', ')} — waiting for you.`, {
       permissionRequestId: req.id,
     });
+    // In the private chat only the newest question matters: older ones the Owner never answered
+    // are replaced (not resumed — a late answer to an old question just confuses the chat).
+    if (origin === 'owner_chat') {
+      for (const old of this.deps.db.listPermissionRequests('pending', 50)) {
+        if (old.id === req.id || old.origin !== 'owner_chat') continue;
+        this.deps.db.resolvePermissionRequest(old.id, 'denied');
+        this.deps.db.setSetting(`perm_superseded:${old.id}`, String(req.id));
+        this.emit('permission_updated', old);
+      }
+    }
     this.emit('permission_created', req);
     return req;
   }
@@ -658,27 +1076,44 @@ export class AgentOrchestrator extends EventEmitter {
     const toolNames = [...new Set(req.tools.map((t) => t.tool))];
     const allowed = decision !== 'deny';
     this.deps.db.resolvePermissionRequest(id, allowed ? 'allowed' : 'denied');
-    if (decision === 'allow_always') allowTools(this.deps.config.agentWorkspaceDir, toolNames);
-    this.log('info', 'permission', `${allowed ? 'Allowed' : 'Declined'} ${toolNames.map(describeTool).join(', ')}${decision === 'allow_always' ? ' (always)' : ''}.`);
+    // Money, sending, sharing and deleting can't be "always" — those stay one-time.
+    const always = decision === 'allow_always' ? allowTools(this.deps.config.agentWorkspaceDir, toolNames) : [];
+    const forTask = decision === 'allow_task' && req.origin === 'owner_chat';
+    this.log(
+      'info',
+      'permission',
+      `${allowed ? 'Allowed' : 'Declined'} ${toolNames.map(describeTool).join(', ')}${always.length ? ' (always)' : forTask ? ' (and the rest of this task)' : allowed ? ' (this once)' : ''}.`
+    );
     this.emit('permission_updated', req);
+
+    // Declined, and the Owner has moved on in the chat since? Then there is nothing to resume.
+    if (!allowed && req.origin === 'owner_chat') {
+      const askedMs = new Date(`${req.createdAt.replace(' ', 'T')}Z`).getTime();
+      if (this.deps.db.listOwnerChat(30).some((c) => c.role === 'owner' && c.createdMs > askedMs)) return;
+    }
 
     const labels = toolNames.map(describeTool).join(', ');
     const resume: AgentRunContext['resume'] = {
       provider: req.provider as AgentProvider,
       sessionId: req.sessionId,
-      allowTools: allowed ? toolNames : [],
+      allowTools: allowed ? [...new Set([...toolNames, ...(forTask ? taskAllowedTools(readPolicy(this.deps.config.agentWorkspaceDir)) : [])])] : [],
       note: allowed
-        ? `The Owner approved: ${labels}. Use it now to finish the task, then return the final JSON.`
+        ? forTask
+          ? `The Owner approved ${labels} and everything else this task needs (e.g. emailing the customer). Finish the whole task now, then return the final JSON.`
+          : `The Owner approved: ${labels}. Use it now to finish the task, then return the final JSON.`
         : `The Owner declined: ${labels}. Do not use it. Finish as well as you can without it (say the Owner will follow up if needed), then return the final JSON.`,
     };
 
     await this.queue.enqueue(`permission-${id}`, async () => {
       if (req.origin === 'owner_chat') {
         try {
-          const output = await this.deps.brain.run({ ...this.emptyContext(), resume });
-          this.postOwnerChatAnswer(output);
+          const output = await this.runBrain({ ...this.emptyContext(), trust: 'owner', resume }, 'owner');
+          this.postOwnerChatAnswer(output, { afterPermissionId: id });
         } catch (err) {
-          this.addOwnerChatMessage(`I couldn't finish that: ${err instanceof Error ? err.message : String(err)}`, { ok: false });
+          this.addOwnerChatMessage(`I couldn't finish that: ${err instanceof Error ? err.message : String(err)}`, {
+            ok: false,
+            afterPermissionId: id,
+          });
         }
         return;
       }
@@ -725,13 +1160,14 @@ export class AgentOrchestrator extends EventEmitter {
     this.emit('owner_chat', entry);
   }
 
-  private postOwnerChatAnswer(output: AgentResult): void {
+  private postOwnerChatAnswer(output: AgentResult, meta: Record<string, unknown> = {}): void {
     if ((output.meta?.permissionRequests.length ?? 0) > 0 && output.meta?.sessionId) {
       const req = this.createPermissionRequest(output, 'owner_chat', {});
-      this.addOwnerChatMessage(this.permissionAskText(req), { permissionRequestId: req.id });
+      this.addOwnerChatMessage(this.permissionAskText(req), { ...meta, permissionRequestId: req.id });
       return;
     }
-    this.addOwnerChatMessage((output.group_reply || output.internal_notes || 'Done.').trim(), { ok: true });
+    const files = this.agentFiles(output);
+    this.addOwnerChatMessage((output.group_reply || output.internal_notes || 'Done.').trim(), { ...meta, ok: true, ...(files.length ? { files } : {}) });
   }
 
   private permissionAskText(req: PermissionRequestRecord): string {
@@ -771,6 +1207,7 @@ export class AgentOrchestrator extends EventEmitter {
         sendTypingIndicator: this.deps.config.sendTypingIndicator,
       });
       sent = true;
+      await this.sendFilesToGroup(existing.groupJid, this.approvalFiles(approvalId));
     }
     const status = action === 'approve_send' ? 'approved_sent' : 'approved_silent';
     const updated = this.deps.db.resolveApproval(approvalId, status, finalReply, options?.ownerNote);
@@ -781,38 +1218,111 @@ export class AgentOrchestrator extends EventEmitter {
     return updated!;
   }
 
+  public approvalFiles(approvalId: number): string[] {
+    try {
+      return JSON.parse(this.deps.db.getSetting(`approval_files:${approvalId}`) ?? '[]') as string[];
+    } catch {
+      return [];
+    }
+  }
+
   // ------------------------------------------------------------------ the Owner's web chat
 
   /**
    * `@group <instruction>` → the agent drafts a message for that group (you review it);
    * `@group exact: <text>` → sent as typed; anything else → a private question to the agent.
    */
-  public async handleOwnerCommand(rawText: string): Promise<OwnerCommandResult> {
+  public async handleOwnerCommand(rawText: string, opts: { attachments?: OwnerAttachment[] } = {}): Promise<OwnerCommandResult> {
     const text = rawText.trim();
-    if (!text) return { ok: false, replyText: 'Type a message first.' };
-    if (text.startsWith('@')) return this.executeAtCommand(text);
-    return this.askAgent(text);
+    const attachments = opts.attachments ?? [];
+    if (!text && attachments.length === 0) return { ok: false, replyText: 'Type a message first.' };
+    if (text.startsWith('@') && attachments.length === 0) return this.executeAtCommand(text);
+    return this.askAgent(text || 'Have a look at the attached file(s).', attachments);
+  }
+
+  /** Saves a file the Owner sent (web upload or WhatsApp self-chat) and makes its readable text version. */
+  public async saveOwnerFile(buffer: Buffer, fileName: string, mime: string): Promise<OwnerAttachment & { size: number }> {
+    const saved = saveAttachmentBuffer({
+      buffer,
+      dataDir: this.deps.config.dataDir,
+      waMessageId: `owner-${Date.now()}`,
+      mimeType: mime,
+      originalName: fileName,
+      maxAttachmentMb: this.deps.config.maxAttachmentMb,
+    });
+    const tv =
+      saved.mediaType === 'image'
+        ? { textPath: null, note: null }
+        : await makeTextVersion(saved.filePath, saved.mimeType, this.deps.getTranscriberOptions());
+    return { name: fileName, path: saved.filePath, mime: saved.mimeType, textPath: tv.textPath, note: tv.note, size: saved.sizeBytes };
+  }
+
+  public workspacePath(rel: string): string {
+    return path.join(this.deps.config.agentWorkspaceDir, rel);
+  }
+
+  /** Files the agent listed in its answer that really exist inside its folder. */
+  public agentFiles(output: AgentResult): string[] {
+    const ws = path.resolve(this.deps.config.agentWorkspaceDir);
+    return (output.files ?? [])
+      .map((f) => path.resolve(ws, f))
+      .filter((f) => f.startsWith(ws + path.sep) && !f.includes(`${path.sep}.claude${path.sep}`) && fs.existsSync(f) && fs.statSync(f).isFile())
+      .map((f) => path.relative(ws, f));
+  }
+
+  private async sendFilesToGroup(groupJid: string, files: string[]): Promise<void> {
+    if (!files.length || !this.deps.transport.sendDocument) return;
+    for (const f of files) {
+      try {
+        await this.deps.transport.sendDocument(groupJid, path.join(this.deps.config.agentWorkspaceDir, f));
+      } catch (err) {
+        this.log('warn', 'whatsapp', `Could not send ${path.basename(f)}: ${err instanceof Error ? err.message : String(err)}`);
+      }
+    }
   }
 
   /** A private question from the Owner, answered by the CLI with all its skills and connectors. */
-  public async askAgent(question: string): Promise<OwnerCommandResult> {
+  public async askAgent(question: string, attachments: OwnerAttachment[] = []): Promise<OwnerCommandResult> {
     const activeGroups = this.deps.db.listSyncedGroups(true);
+    // The conversation so far — minus "I need your OK…" prompts and errors, so the details the
+    // Owner gave (customer, amounts…) are never pushed out of view.
     const recentChat = this.deps.db
-      .listOwnerChat(12)
+      .listOwnerChat(40)
       .filter((c) => c.text !== question)
+      .filter((c) => {
+        const m = (c.meta ?? {}) as { action?: string; ok?: boolean };
+        return m.action !== 'permission_needed' && m.ok !== false;
+      })
+      .slice(-16)
       .map((c) => ({ role: c.role, text: c.text }));
     try {
-      const output = await this.deps.brain.run({
-        ...this.emptyContext(),
-        historySearchHits: searchAllActiveGroupsForOwner(this.deps.db, question, 10),
-        ownerChat: { question, activeGroups: activeGroups.map((g) => `${g.subject} (@${g.handle})`), recentChat },
-      });
+      const output = await this.runBrain(
+        {
+          ...this.emptyContext(),
+          trust: 'owner',
+          model: attachments.length === 0 && isSmallTalk(question) ? 'haiku' : undefined,
+          attachments,
+          historySearchHits: searchAllActiveGroupsForOwner(this.deps.db, question, 10),
+          ownerChat: {
+            question,
+            activeGroups: activeGroups.map((g) => `${g.subject} (@${g.handle})`),
+            recentChat,
+            earlierChat: searchOwnerChat(this.deps.db, question, { skipLatest: 20 }),
+          },
+        },
+        'owner'
+      );
       if ((output.meta?.permissionRequests.length ?? 0) > 0 && output.meta?.sessionId) {
         const req = this.createPermissionRequest(output, 'owner_chat', {});
         return { ok: true, action: 'permission_needed', permissionRequestId: req.id, replyText: this.permissionAskText(req) };
       }
-      return { ok: true, action: 'answer', replyText: (output.group_reply || output.internal_notes || 'Done.').trim() };
+      const files = this.agentFiles(output);
+      return { ok: true, action: 'answer', replyText: (output.group_reply || output.internal_notes || 'Done.').trim(), files };
     } catch (err) {
+      if (isRateLimitError(err)) {
+        const at = new Date(limitResetAt(err)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
+        return { ok: false, action: 'error', replyText: `Claude's usage limit is used up until ${at}. Ask me again after that.` };
+      }
       return { ok: false, action: 'error', replyText: `I couldn't answer that: ${err instanceof Error ? err.message : String(err)}` };
     }
   }

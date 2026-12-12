@@ -9,6 +9,7 @@ export interface RuntimeControlSnapshot {
   provider: AgentProvider;
   fallbackEnabled: boolean;
   rateLimitedUntil: string | null;
+  whatsappAsk: { enabled: boolean; graceMs: number };
 }
 
 export interface ToolCheck {
@@ -175,7 +176,19 @@ export interface OwnerChatEntry {
   id: number;
   role: 'owner' | 'agent';
   text: string;
-  meta: { ok?: boolean; action?: string; targetJid?: string; approvalId?: number; permissionRequestId?: number } | null;
+  meta: {
+    ok?: boolean;
+    action?: string;
+    targetJid?: string;
+    approvalId?: number;
+    permissionRequestId?: number;
+    /** 'whatsapp' when the Owner asked from their WhatsApp self-chat. */
+    source?: string;
+    /** Files the Owner sent with the message. */
+    attachments?: Array<{ name: string; mime: string; size: number; ref?: string }>;
+    /** Files the agent made (paths in its folder, e.g. work/invoice.pdf). */
+    files?: string[];
+  } | null;
   createdMs: number;
 }
 
@@ -192,7 +205,11 @@ export interface PermissionRequestView {
   id: number;
   provider: AgentProvider;
   sessionId: string;
-  tools: Array<{ tool: string; input: unknown; label: string }>;
+  tools: Array<{ tool: string; input: unknown; label: string; risk: ToolRisk; riskLabel: string; account: string | null }>;
+  /** False for money, sending, sharing and deleting: asked every time. */
+  canAlways: boolean;
+  canTask?: boolean;
+  superseded?: boolean;
   origin: 'group' | 'owner_chat';
   groupJid: string | null;
   taskId: number | null;
@@ -206,7 +223,9 @@ export interface PermissionRequestView {
   senderName: string | null;
 }
 
-export type PermissionDecision = 'allow_once' | 'allow_always' | 'deny';
+export type PermissionDecision = 'allow_once' | 'allow_task' | 'allow_always' | 'deny';
+
+export type ToolRisk = 'read' | 'draft' | 'change' | 'send' | 'share' | 'delete' | 'money';
 
 export interface ConnectorInfo {
   name: string;
@@ -214,6 +233,11 @@ export interface ConnectorInfo {
   toolPrefix: string;
   source: 'claude.ai' | 'local';
   status: 'connected' | 'needs_auth' | 'failed' | 'unknown';
+  /** Off → blocked in the CLI's settings; the agent can't see it. */
+  enabled: boolean;
+  account: string | null;
+  business: boolean;
+  tools: { autoInPrivate: number; ask: number; alwaysAsk: number; alwaysAskExamples: string[] };
 }
 
 export interface ConnectorsPayload {
@@ -221,6 +245,7 @@ export interface ConnectorsPayload {
   checkedAt: string | null;
   items: ConnectorInfo[];
   error: string | null;
+  policy: { businessAccount: string | null; privateReads: boolean; workbench: boolean };
 }
 
 export interface ProviderInfo {
@@ -233,6 +258,7 @@ export interface AgentOverview {
   provider: AgentProvider;
   fallbackEnabled: boolean;
   rateLimitedUntil: string | null;
+  whatsappAsk: { enabled: boolean; graceMs: number; available: boolean };
   providers: Record<AgentProvider, ProviderInfo>;
   whatsapp: {
     enabled: boolean;

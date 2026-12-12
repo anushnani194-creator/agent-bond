@@ -4,9 +4,21 @@ import http, { type IncomingMessage, type ServerResponse } from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { OWNER_PREVIEW_REASON, type AgentOrchestrator } from '../agent/orchestrator.js';
-import { describeTool, disallowTool, listAllowedTools } from '../agent/agentSettings.js';
+import { describeTool, disallowTool, ensureAgentSettings, listAllowedTools, syncPermissionsFromPolicy } from '../agent/agentSettings.js';
+import {
+  adoptConnectors,
+  ALWAYS_ASK,
+  classifyTool,
+  connectorOf,
+  readPolicy,
+  rememberTools,
+  RISK_LABELS,
+  summarizeConnectorTools,
+  writePolicy,
+} from '../agent/toolPolicy.js';
 import { listWorkspaceSkills } from '../agent/brain.js';
-import { listClaudeConnectors, type ConnectorInfo } from '../agent/connectors.js';
+import type { OwnerAttachment } from '../agent/orchestrator.js';
+import { listClaudeConnectors, scanClaudeTools, type ConnectorInfo } from '../agent/connectors.js';
 import { exportSpreadsheets } from '../export/spreadsheet.js';
 import { runPreflight } from '../preflight/detector.js';
 import { buildSetupGuide } from '../preflight/setupFlow.js';
@@ -14,6 +26,22 @@ import { computeNextRunAt, type BondScheduler } from '../scheduler/scheduler.js'
 import type { BondDatabase, PermissionRequestRecord } from '../storage/db.js';
 import type { AppConfig, GroupTriggerMode, PreflightReport, ScheduleCadence, ScheduleDeliveryMode } from '../types.js';
 import type { WhatsAppTransport } from '../whatsapp/gateway.js';
+import type { SelfChatDesk } from '../whatsapp/selfChat.js';
+import type { ProactiveEngine } from '../agent/proactiveEngine.js';
+import type { KeepAwake } from '../system/keepAwake.js';
+import {
+  addFollowUps,
+  closeFollowUps,
+  lastRun,
+  listFollowUps,
+  listTrusted,
+  readProactiveSettings,
+  recentProactive,
+  routineEnabled,
+  ROUTINES,
+  setTrusted,
+  writeProactiveSettings,
+} from '../agent/proactive.js';
 
 export interface WebServerDeps {
   config: AppConfig;
@@ -23,9 +51,16 @@ export interface WebServerDeps {
   getPreflight: () => PreflightReport;
   setPreflight: (report: PreflightReport) => void;
   scheduler?: BondScheduler;
+  selfChat?: SelfChatDesk;
+  proactive?: ProactiveEngine;
+  keepAwake?: KeepAwake;
 }
 
 const COOKIE_NAME = 'bond_session';
+/** Stay signed in for 30 days on a browser (the cookie is HttpOnly and tied to the token). */
+const SESSION_MAX_AGE_S = 30 * 24 * 60 * 60;
+/** One-time sign-in links (`bond open`, `bond phone`) work once, for 5 minutes. */
+const LOGIN_LINK_TTL_MS = 5 * 60_000;
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 
 const STATIC_MIME: Record<string, string> = {
@@ -72,6 +107,35 @@ async function readJsonBody(req: IncomingMessage, maxBytes = 8 * 1024 * 1024): P
   return JSON.parse(Buffer.concat(chunks).toString('utf8')) as Record<string, unknown>;
 }
 
+const FILE_MIME: Record<string, string> = {
+  '.pdf': 'application/pdf',
+  '.xlsx': 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet',
+  '.docx': 'application/vnd.openxmlformats-officedocument.wordprocessingml.document',
+  '.csv': 'text/csv; charset=utf-8',
+  '.txt': 'text/plain; charset=utf-8',
+  '.md': 'text/markdown; charset=utf-8',
+  '.ogg': 'audio/ogg',
+  '.mp3': 'audio/mpeg',
+  '.m4a': 'audio/mp4',
+  '.mp4': 'video/mp4',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.zip': 'application/zip',
+};
+
+async function readRawBody(req: IncomingMessage, maxBytes: number): Promise<Buffer> {
+  const chunks: Buffer[] = [];
+  let total = 0;
+  for await (const chunk of req) {
+    const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+    total += buf.length;
+    if (total > maxBytes) throw new Error(`The file is bigger than ${Math.round(maxBytes / 1024 / 1024)} MB`);
+    chunks.push(buf);
+  }
+  return Buffer.concat(chunks);
+}
+
 function sendJson(res: ServerResponse, status: number, payload: unknown): void {
   const body = JSON.stringify(payload);
   res.writeHead(status, {
@@ -100,6 +164,9 @@ export class ControlCenterServer {
   private readonly sseClients = new Set<ServerResponse>();
   private ssePingTimer: NodeJS.Timeout | null = null;
   private readonly sessionHash: string;
+  private readonly loginCodes = new Map<string, number>();
+  /** Files uploaded in the web chat, waiting to be sent with a message (token → file). */
+  private readonly uploads = new Map<string, OwnerAttachment & { size: number; at: number }>();
 
   constructor(private readonly deps: WebServerDeps) {
     this.sessionHash = crypto
@@ -187,6 +254,33 @@ export class ControlCenterServer {
     this.server = null;
   }
 
+  /** `att:2026-12/x.pdf` (uploads) or `ws:work/x.pdf` (files the agent made). */
+  private chatFileRef(absPath: string): string {
+    const att = path.resolve(this.deps.config.dataDir, 'attachments');
+    const rel = path.relative(att, absPath);
+    return rel.startsWith('..') ? `ws:${path.relative(this.deps.config.agentWorkspaceDir, absPath)}` : `att:${rel}`;
+  }
+
+  private resolveChatFile(ref: string): string | null {
+    const m = /^(att|ws):(.+)$/.exec(ref);
+    if (!m || m[2].includes('\0')) return null;
+    const root = path.resolve(m[1] === 'att' ? path.join(this.deps.config.dataDir, 'attachments') : this.deps.config.agentWorkspaceDir);
+    const full = path.resolve(root, m[2]);
+    if (!full.startsWith(root + path.sep)) return null;
+    if (m[1] === 'ws' && !/^(work|memory)\//.test(path.relative(root, full))) return null;
+    return fs.existsSync(full) && fs.statSync(full).isFile() ? full : null;
+  }
+
+  private sessionCookie(): string {
+    return `${COOKIE_NAME}=${this.sessionHash}; HttpOnly; SameSite=Lax; Path=/; Max-Age=${SESSION_MAX_AGE_S}`;
+  }
+
+  private useLoginCode(code: string): boolean {
+    const exp = this.loginCodes.get(code);
+    this.loginCodes.delete(code);
+    return exp !== undefined && exp >= Date.now();
+  }
+
   private isAuthenticated(req: IncomingMessage): boolean {
     const authHeader = req.headers.authorization;
     if (authHeader && authHeader.startsWith('Bearer ')) {
@@ -209,7 +303,17 @@ export class ControlCenterServer {
       groupSubject: group?.subject ?? null,
       messageBody: message?.role === 'member' ? message.body : null,
       senderName: message?.role === 'member' ? message.senderName : null,
-      tools: p.tools.map((t) => ({ ...t, label: describeTool(t.tool) })),
+      tools: p.tools.map((t) => {
+        const risk = classifyTool(t.tool);
+        const account = readPolicy(this.deps.config.agentWorkspaceDir).connectors[connectorOf(t.tool) ?? '']?.account ?? null;
+        return { ...t, label: describeTool(t.tool), risk, riskLabel: RISK_LABELS[risk], account };
+      }),
+      /** Money, sending, sharing and deleting are asked every time — no "Always allow". */
+      canAlways: p.tools.every((t) => !ALWAYS_ASK.has(classifyTool(t.tool))),
+      /** Your own requests can be allowed for the whole job ("finalize and email the invoice"). */
+      canTask: p.origin === 'owner_chat',
+      /** Replaced by a newer question before you answered it. */
+      superseded: this.deps.db.getSetting(`perm_superseded:${p.id}`) ? true : false,
     };
   }
 
@@ -217,14 +321,22 @@ export class ControlCenterServer {
   private connectorsInFlight: Promise<void> | null = null;
 
   /** `claude mcp list` health-checks every connector (~10s), so it is cached and refreshed in the background. */
-  private async getConnectors(
-    refresh: boolean
-  ): Promise<{ checking: boolean; checkedAt: string | null; items: ConnectorInfo[]; error: string | null }> {
+  private async getConnectors(refresh: boolean) {
     const stale = !this.connectorsCache || Date.now() - this.connectorsCache.at > 10 * 60_000;
     if ((refresh || stale) && !this.connectorsInFlight) {
       const bin = this.deps.getPreflight().claude.binaryPath ?? (this.deps.config.claudeBin || 'claude');
-      this.connectorsInFlight = listClaudeConnectors(bin, this.deps.config.agentWorkspaceDir)
-        .then((items) => {
+      const ws = this.deps.config.agentWorkspaceDir;
+      this.connectorsInFlight = listClaudeConnectors(bin, ws)
+        .then(async (items) => {
+          const added = adoptConnectors(ws, items.map((i) => i.toolPrefix));
+          if (added.length) {
+            this.deps.orchestrator.log('warn', 'permission', `New connector${added.length > 1 ? 's' : ''} found — switched off until you turn ${added.length > 1 ? 'them' : 'it'} on in Agent.`);
+          }
+          syncPermissionsFromPolicy(ws);
+          // Learn exact tool names (free: the CLI is stopped before any model call).
+          await scanClaudeTools(bin, ws, ensureAgentSettings(ws))
+            .then((tools) => rememberTools(ws, tools))
+            .catch(() => {});
           this.connectorsCache = { at: Date.now(), items, error: null };
         })
         .catch((err) => {
@@ -238,11 +350,48 @@ export class ControlCenterServer {
           this.connectorsInFlight = null;
         });
     }
+    const policy = readPolicy(this.deps.config.agentWorkspaceDir);
     return {
       checking: this.connectorsInFlight !== null,
       checkedAt: this.connectorsCache ? new Date(this.connectorsCache.at).toISOString() : null,
-      items: this.connectorsCache?.items ?? [],
+      items: (this.connectorsCache?.items ?? []).map((c) => {
+        const p = policy.connectors[c.toolPrefix];
+        return {
+          ...c,
+          enabled: p?.enabled !== false,
+          account: p?.account ?? null,
+          business: !!policy.businessAccount && p?.account === policy.businessAccount,
+          tools: summarizeConnectorTools(policy, c.toolPrefix),
+        };
+      }),
       error: this.connectorsCache?.error ?? null,
+      policy: { businessAccount: policy.businessAccount, privateReads: policy.privateReads, workbench: policy.workbench },
+    };
+  }
+
+  private proactivePayload() {
+    const db = this.deps.db;
+    const settings = readProactiveSettings(db);
+    const ws = this.deps.config.agentWorkspaceDir;
+    return {
+      settings: { enabled: settings.enabled, quietStart: settings.quietStart, quietEnd: settings.quietEnd },
+      routines: ROUTINES.map((r) => {
+        const last = lastRun(db, r.id);
+        const on = settings.routines[r.id]?.enabled ?? r.defaultOn;
+        return {
+          id: r.id,
+          name: r.name,
+          description: r.description,
+          when: r.when,
+          enabled: on,
+          // On, but its connector is switched off (e.g. Stripe) → it won't run.
+          blocked: on && !routineEnabled(db, settings, r, ws) ? `Needs ${r.needs} switched on in Connectors` : null,
+          lastRunAt: last ? new Date(last).toISOString() : null,
+        };
+      }),
+      followUps: listFollowUps(db).map((f) => ({ ...f, groupName: f.groupJid ? db.getSyncedGroup(f.groupJid)?.subject ?? null : null })),
+      recent: recentProactive(db).slice(-10).reverse(),
+      backupLast: db.getSetting('backup_last'),
     };
   }
 
@@ -292,6 +441,19 @@ export class ControlCenterServer {
     const url = new URL(req.url ?? '/', `http://${req.headers.host ?? 'localhost'}`);
     const method = req.method ?? 'GET';
 
+    // One-time sign-in link: sets the 30-day session and opens the app.
+    const loginLink = /^\/login\/([A-Za-z0-9_-]{16,64})$/.exec(url.pathname);
+    if (method === 'GET' && loginLink) {
+      const ok = this.useLoginCode(loginLink[1]);
+      res.writeHead(302, {
+        Location: ok ? '/' : '/?login=expired',
+        'Cache-Control': 'no-store',
+        ...(ok ? { 'Set-Cookie': this.sessionCookie() } : {}),
+      });
+      res.end();
+      return;
+    }
+
     // Serve React SPA or static assets
     if (method === 'GET' && !url.pathname.startsWith('/api/')) {
       if (this.tryServeStaticAsset(url.pathname, res)) {
@@ -314,7 +476,7 @@ export class ControlCenterServer {
       }
       res.writeHead(200, {
         'Content-Type': 'application/json',
-        'Set-Cookie': `${COOKIE_NAME}=${this.sessionHash}; HttpOnly; SameSite=Strict; Path=/`,
+        'Set-Cookie': this.sessionCookie(),
       });
       res.end(JSON.stringify({ ok: true }));
       return;
@@ -332,6 +494,16 @@ export class ControlCenterServer {
     // All other /api/* routes require auth
     if (!this.isAuthenticated(req)) {
       sendJson(res, 401, { error: 'Authentication required' });
+      return;
+    }
+
+    // Mint a one-time sign-in link (used by the `bond open` / `bond phone` commands with the token).
+    if (method === 'POST' && url.pathname === '/api/login-link') {
+      const now = Date.now();
+      for (const [c, exp] of this.loginCodes) if (exp < now) this.loginCodes.delete(c);
+      const code = crypto.randomBytes(18).toString('base64url');
+      this.loginCodes.set(code, now + LOGIN_LINK_TTL_MS);
+      sendJson(res, 200, { path: `/login/${code}`, expiresInSeconds: LOGIN_LINK_TTL_MS / 1000 });
       return;
     }
 
@@ -429,19 +601,63 @@ export class ControlCenterServer {
     }
 
     // The Owner's chat with the agent: `@group …` drafts for a group, anything else is a private question.
+    // A file for the web chat: raw bytes, name in X-File-Name. It's converted right away so the
+    // agent can read it (Excel → text, Word → text, voice/video → transcript).
+    if (method === 'POST' && url.pathname === '/api/uploads') {
+      const name = decodeURIComponent(String(req.headers['x-file-name'] ?? 'file')).replace(/[\\/]/g, '_').slice(0, 160) || 'file';
+      const mime = String(req.headers['content-type'] ?? 'application/octet-stream').split(';')[0].trim();
+      try {
+        const buffer = await readRawBody(req, this.deps.config.maxAttachmentMb * 1024 * 1024);
+        if (buffer.length === 0) throw new Error('The file is empty');
+        const saved = await this.deps.orchestrator.saveOwnerFile(buffer, name, mime);
+        const token = crypto.randomBytes(12).toString('base64url');
+        const now = Date.now();
+        for (const [k, v] of this.uploads) if (now - v.at > 6 * 60 * 60_000) this.uploads.delete(k);
+        this.uploads.set(token, { ...saved, at: now });
+        sendJson(res, 200, { token, name: saved.name, mime: saved.mime, size: saved.size, readable: !!saved.textPath || saved.mime.startsWith('image/') || saved.mime === 'application/pdf', note: saved.note });
+      } catch (err) {
+        sendJson(res, 400, { error: err instanceof Error ? err.message : String(err) });
+      }
+      return;
+    }
+
+    // Download a file from the chat: an upload (att:…) or something the agent made (ws:work/…).
+    if (method === 'GET' && url.pathname === '/api/files') {
+      const ref = url.searchParams.get('ref') ?? '';
+      const file = this.resolveChatFile(ref);
+      if (!file) {
+        sendJson(res, 404, { error: 'File not found' });
+        return;
+      }
+      const ext = path.extname(file).toLowerCase();
+      res.writeHead(200, {
+        'Content-Type': STATIC_MIME[ext] ?? FILE_MIME[ext] ?? 'application/octet-stream',
+        'Content-Disposition': `${url.searchParams.get('download') ? 'attachment' : 'inline'}; filename="${path.basename(file).replace(/"/g, '')}"`,
+        'Cache-Control': 'private, max-age=300',
+      });
+      fs.createReadStream(file).pipe(res);
+      return;
+    }
+
     if (method === 'POST' && url.pathname === '/api/command') {
       const body = await readJsonBody(req);
       const text = String(body['text'] ?? '').trim();
-      if (!text) {
+      const tokens = Array.isArray(body['attachments']) ? (body['attachments'] as unknown[]).map(String) : [];
+      const attachments = tokens.map((t) => this.uploads.get(t)).filter((a): a is NonNullable<typeof a> => !!a);
+      if (!text && attachments.length === 0) {
         sendJson(res, 400, { error: 'Command text cannot be empty' });
         return;
       }
       // The web Chat page is one persistent thread: store both sides.
-      const ownerEntry = this.deps.db.addOwnerChat('owner', text);
+      const ownerEntry = this.deps.db.addOwnerChat('owner', text || 'Have a look at this file.', {
+        ...(attachments.length
+          ? { attachments: attachments.map((a) => ({ name: a.name, mime: a.mime, size: a.size, ref: this.chatFileRef(a.path) })) }
+          : {}),
+      });
       this.deps.orchestrator.emit('owner_chat', ownerEntry);
       let result;
       try {
-        result = await this.deps.orchestrator.handleOwnerCommand(text);
+        result = await this.deps.orchestrator.handleOwnerCommand(text, { attachments });
       } catch (err) {
         result = { ok: false, replyText: `Something went wrong: ${err instanceof Error ? err.message : String(err)}` };
       }
@@ -454,6 +670,7 @@ export class ControlCenterServer {
         targetJid: 'targetJid' in result ? result.targetJid : undefined,
         approvalId: 'approvalId' in result ? result.approvalId : undefined,
         permissionRequestId: 'permissionRequestId' in result ? result.permissionRequestId : undefined,
+        ...('files' in result && result.files?.length ? { files: result.files } : {}),
       });
       this.deps.orchestrator.emit('owner_chat', agentEntry);
       sendJson(res, 200, { ...result, chat: { owner: ownerEntry, agent: agentEntry } });
@@ -706,6 +923,7 @@ export class ControlCenterServer {
         provider: rt.getProvider(),
         fallbackEnabled: rt.isFallbackEnabled(),
         rateLimitedUntil: rt.getRateLimitedUntilIso(),
+        whatsappAsk: { enabled: rt.isWhatsAppAskEnabled(), graceMs: rt.getWhatsAppAskGraceMs(), available: Boolean(this.deps.selfChat) },
         providers: {
           claude: {
             cli: preflight.claude,
@@ -748,6 +966,8 @@ export class ControlCenterServer {
         rt.setModel('claude', body['claudeModel']);
       }
       if (typeof body['codexModel'] === 'string') rt.setModel('codex', body['codexModel'].trim() || null);
+      if (typeof body['whatsappAskEnabled'] === 'boolean') rt.setWhatsAppAskEnabled(body['whatsappAskEnabled']);
+      if (typeof body['whatsappAskGraceMs'] === 'number') rt.setWhatsAppAskGraceMs(body['whatsappAskGraceMs']);
       this.deps.orchestrator.log('info', 'agent', 'Agent brain settings changed.', rt.getSnapshot());
       sendJson(res, 200, { ok: true, control: rt.getSnapshot() });
       return;
@@ -766,9 +986,189 @@ export class ControlCenterServer {
       return;
     }
 
+    // "Send a test" for WhatsApp asks: a message in the Owner's own self-chat.
+    if (method === 'POST' && url.pathname === '/api/whatsapp/test-ask') {
+      if (!this.deps.selfChat) {
+        sendJson(res, 501, { error: 'WhatsApp asks are not available.' });
+        return;
+      }
+      if (this.deps.transport.getStatus() !== 'connected') {
+        sendJson(res, 409, { error: 'Connect WhatsApp first.' });
+        return;
+      }
+      await this.deps.selfChat.sendTest();
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
     // Connectors come from the Claude CLI itself (claude.ai integrations + `claude mcp add`).
     if (method === 'GET' && url.pathname === '/api/agent/connectors') {
       sendJson(res, 200, await this.getConnectors(url.searchParams.get('refresh') === '1'));
+      return;
+    }
+
+    // Switch a connector on/off for the agent (off = denied in the CLI's settings) or name its account.
+    if (method === 'POST' && url.pathname === '/api/agent/connectors/policy') {
+      const body = await readJsonBody(req);
+      const prefix = String(body['toolPrefix'] ?? '');
+      if (!/^mcp__[A-Za-z0-9_-]+$/.test(prefix)) {
+        sendJson(res, 400, { error: 'toolPrefix is required' });
+        return;
+      }
+      const ws = this.deps.config.agentWorkspaceDir;
+      const policy = readPolicy(ws);
+      const cur = policy.connectors[prefix] ?? { enabled: true };
+      if (typeof body['enabled'] === 'boolean') cur.enabled = body['enabled'];
+      if (typeof body['account'] === 'string') cur.account = body['account'].trim() || undefined;
+      policy.connectors[prefix] = cur;
+      writePolicy(ws, policy);
+      syncPermissionsFromPolicy(ws);
+      const label = prefix.replace(/^mcp__(claude_ai_)?/, '').replace(/_/g, ' ');
+      if (typeof body['enabled'] === 'boolean') {
+        this.deps.orchestrator.log('info', 'permission', `${label} ${cur.enabled ? 'switched on' : 'switched off'} for the agent.`);
+      }
+      sendJson(res, 200, await this.getConnectors(false));
+      return;
+    }
+
+    // What the agent remembers: memory/*.md and its daily journal.
+    if (method === 'GET' && url.pathname === '/api/agent/memory') {
+      const root = path.join(this.deps.config.agentWorkspaceDir, 'memory');
+      const files: Array<{ path: string; size: number; updatedAt: string; journal: boolean }> = [];
+      const walk = (dir: string) => {
+        for (const e of fs.existsSync(dir) ? fs.readdirSync(dir, { withFileTypes: true }) : []) {
+          const full = path.join(dir, e.name);
+          if (e.isDirectory()) walk(full);
+          else if (e.name.endsWith('.md') && !e.name.endsWith('.example.md')) {
+            const st = fs.statSync(full);
+            const rel = path.relative(this.deps.config.agentWorkspaceDir, full);
+            files.push({ path: rel, size: st.size, updatedAt: st.mtime.toISOString(), journal: rel.startsWith('memory/journal/') });
+          }
+        }
+      };
+      walk(root);
+      files.sort((a, b) => Number(a.journal) - Number(b.journal) || (a.journal ? b.path.localeCompare(a.path) : a.path.localeCompare(b.path)));
+      sendJson(res, 200, { files });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/agent/journal') {
+      void this.deps.orchestrator.writeJournal(new Date()).then((wrote) => {
+        if (!wrote) this.deps.orchestrator.log('info', 'memory', 'Nothing new to write in today’s journal.');
+      });
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    // ---- Keep the laptop awake while the agent runs
+    if (method === 'GET' && url.pathname === '/api/system/awake') {
+      sendJson(res, 200, this.deps.keepAwake?.status() ?? { enabled: false, holding: false, reason: 'not available', battery: null });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/system/awake') {
+      const body = await readJsonBody(req);
+      this.deps.db.setSetting('keep_awake', body['enabled'] === false ? 'false' : 'true');
+      this.deps.keepAwake?.check();
+      this.deps.orchestrator.log('info', 'system', body['enabled'] === false ? 'The laptop may sleep again.' : 'Keeping the laptop awake.');
+      sendJson(res, 200, this.deps.keepAwake?.status() ?? { enabled: body['enabled'] !== false, holding: false, reason: 'not available', battery: null });
+      return;
+    }
+
+    // ---- On its own: routines, follow-ups, trusted teammates
+    if (method === 'GET' && url.pathname === '/api/agent/proactive') {
+      sendJson(res, 200, this.proactivePayload());
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/agent/proactive') {
+      const body = await readJsonBody(req);
+      const s = readProactiveSettings(this.deps.db);
+      const patch: Partial<typeof s> = {};
+      if (typeof body['enabled'] === 'boolean') patch.enabled = body['enabled'];
+      for (const k of ['quietStart', 'quietEnd'] as const) {
+        const v = Number(body[k]);
+        if (body[k] !== undefined && Number.isInteger(v) && v >= 0 && v <= 23) patch[k] = v;
+      }
+      const r = body['routine'] as { id?: string; enabled?: boolean } | undefined;
+      if (r?.id && ROUTINES.some((x) => x.id === r.id) && typeof r.enabled === 'boolean') {
+        patch.routines = { ...s.routines, [r.id]: { enabled: r.enabled } };
+      }
+      writeProactiveSettings(this.deps.db, patch);
+      sendJson(res, 200, this.proactivePayload());
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/agent/proactive/run') {
+      const body = await readJsonBody(req);
+      const id = String(body['id'] ?? '');
+      if (!this.deps.proactive || !ROUTINES.some((r) => r.id === id)) {
+        sendJson(res, 400, { error: 'Unknown routine' });
+        return;
+      }
+      void this.deps.proactive.runRoutine(id);
+      sendJson(res, 200, { ok: true });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/agent/followups') {
+      const body = await readJsonBody(req);
+      const added = addFollowUps(
+        this.deps.db,
+        [{ at: String(body['at'] ?? ''), about: String(body['about'] ?? ''), groupJid: body['groupJid'] ? String(body['groupJid']) : null }],
+        'owner'
+      );
+      if (added.length === 0) {
+        sendJson(res, 400, { error: 'Give a time in the future and what to check.' });
+        return;
+      }
+      sendJson(res, 200, this.proactivePayload());
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/agent/followups/cancel') {
+      const body = await readJsonBody(req);
+      closeFollowUps(this.deps.db, [Number(body['id'])], 'cancelled');
+      sendJson(res, 200, this.proactivePayload());
+      return;
+    }
+
+    if (method === 'GET' && url.pathname === '/api/agent/trusted') {
+      const trusted = listTrusted(this.deps.db);
+      const contacts = this.deps.db
+        .listSyncedContacts(2000)
+        .filter((c) => c.displayName || c.pushName)
+        .map((c) => ({ jid: c.jid, phone: c.phone, name: c.displayName || c.pushName || c.phone }));
+      sendJson(res, 200, { trusted, contacts });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/agent/trusted') {
+      const body = await readJsonBody(req);
+      const jid = String(body['jid'] ?? '');
+      const known = this.deps.db.listSyncedContacts(5000).find((c) => c.jid === jid);
+      const existing = listTrusted(this.deps.db).find((p) => p.jid === jid);
+      if (!known && !existing) {
+        sendJson(res, 404, { error: 'Unknown contact' });
+        return;
+      }
+      const name = known ? known.displayName || known.pushName || known.phone : existing!.name;
+      setTrusted(this.deps.db, { jid, name, phone: known?.phone ?? existing?.phone }, Boolean(body['trusted']));
+      this.deps.orchestrator.log('info', 'control', body['trusted'] ? `${name} is now a trusted teammate.` : `${name} is no longer trusted.`);
+      sendJson(res, 200, { trusted: listTrusted(this.deps.db) });
+      return;
+    }
+
+    if (method === 'POST' && url.pathname === '/api/agent/policy') {
+      const body = await readJsonBody(req);
+      const ws = this.deps.config.agentWorkspaceDir;
+      const policy = readPolicy(ws);
+      if (typeof body['workbench'] === 'boolean') policy.workbench = body['workbench'];
+      if (typeof body['privateReads'] === 'boolean') policy.privateReads = body['privateReads'];
+      if (typeof body['businessAccount'] === 'string') policy.businessAccount = body['businessAccount'].trim() || null;
+      writePolicy(ws, policy);
+      syncPermissionsFromPolicy(ws);
+      sendJson(res, 200, await this.getConnectors(false));
       return;
     }
 
@@ -784,8 +1184,8 @@ export class ControlCenterServer {
     if (method === 'POST' && permResolve) {
       const body = await readJsonBody(req);
       const decision = String(body['decision'] ?? '');
-      if (decision !== 'allow_once' && decision !== 'allow_always' && decision !== 'deny') {
-        sendJson(res, 400, { error: 'decision must be allow_once, allow_always or deny' });
+      if (decision !== 'allow_once' && decision !== 'allow_task' && decision !== 'allow_always' && decision !== 'deny') {
+        sendJson(res, 400, { error: 'decision must be allow_once, allow_task, allow_always or deny' });
         return;
       }
       const id = Number(permResolve[1]);

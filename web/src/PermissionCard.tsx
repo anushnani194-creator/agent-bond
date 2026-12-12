@@ -1,5 +1,5 @@
 import React, { useState } from 'react';
-import { Loader2, ShieldQuestion } from 'lucide-react';
+import { AlertTriangle, Loader2, ShieldQuestion } from 'lucide-react';
 import { apiFetch } from './api';
 import type { PermissionDecision, PermissionRequestView } from './types';
 import { Button, timeAgo, toMs } from './ui';
@@ -29,6 +29,9 @@ export const PermissionCard: React.FC<{
   const [busy, setBusy] = useState<PermissionDecision | null>(null);
   const [error, setError] = useState('');
   const uniqueLabels = [...new Set(request.tools.map((t) => t.label))];
+  const risky = request.tools.filter((t) => ['money', 'send', 'share', 'delete'].includes(t.risk));
+  const riskText = [...new Set(risky.map((t) => t.riskLabel))].join(' · ');
+  const account = request.tools.find((t) => t.account)?.account;
   const decide = async (decision: PermissionDecision) => {
     setBusy(decision);
     setError('');
@@ -39,7 +42,9 @@ export const PermissionCard: React.FC<{
           ? 'Declined — the agent will continue without it'
           : decision === 'allow_always'
             ? `Allowed from now on — the agent is continuing`
-            : 'Allowed once — the agent is continuing'
+            : decision === 'allow_task'
+              ? 'Allowed for this job — the agent is finishing it'
+              : 'Allowed once — the agent is continuing'
       );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Could not answer');
@@ -51,17 +56,21 @@ export const PermissionCard: React.FC<{
     return (
       <div className="inline-flex items-center gap-2 rounded-xl border border-stone-200 bg-white px-3 py-2 text-[13px] text-zinc-600">
         <ShieldQuestion className="h-4 w-4 text-zinc-400" aria-hidden="true" />
-        {uniqueLabels.join(', ')} · {request.status === 'allowed' ? 'you allowed it' : 'you declined'}
+        {uniqueLabels.join(', ')} · {request.status === 'allowed' ? 'you allowed it' : request.superseded ? 'replaced by a newer question' : 'you declined'}
       </div>
     );
   }
 
   return (
-    <article className="overflow-hidden rounded-2xl border border-amber-200 bg-white">
+    <article className={`overflow-hidden rounded-2xl border bg-white ${risky.length ? 'border-rose-300' : 'border-amber-200'}`}>
       <div className="flex flex-col gap-2.5 px-4 py-4 sm:px-[18px]">
         <div className="flex items-start gap-2.5">
-          <span className="mt-0.5 flex h-7 w-7 flex-none items-center justify-center rounded-lg bg-amber-100">
-            <ShieldQuestion className="h-4 w-4 text-amber-800" aria-hidden="true" />
+          <span className={`mt-0.5 flex h-7 w-7 flex-none items-center justify-center rounded-lg ${risky.length ? 'bg-rose-100' : 'bg-amber-100'}`}>
+            {risky.length ? (
+              <AlertTriangle className="h-4 w-4 text-rose-700" aria-hidden="true" />
+            ) : (
+              <ShieldQuestion className="h-4 w-4 text-amber-800" aria-hidden="true" />
+            )}
           </span>
           <div className="min-w-0 flex-1">
             <div className="text-[15px] font-semibold">
@@ -69,8 +78,14 @@ export const PermissionCard: React.FC<{
             </div>
             <div className="text-[13px] text-zinc-500">
               {request.origin === 'group' && request.groupSubject ? `In ${request.groupSubject}` : 'For your question'} ·{' '}
+              {account ? `${account} · ` : ''}
               {request.provider === 'codex' ? 'Codex' : 'Claude'} · {timeAgo(toMs(request.createdAt))}
             </div>
+            {risky.length > 0 && (
+              <div className="mt-1.5 inline-flex rounded-full bg-rose-50 px-2.5 py-0.5 text-[12px] font-semibold text-rose-800">
+                {riskText} — asked every time
+              </div>
+            )}
           </div>
         </div>
         {!compact && request.messageBody && (
@@ -99,10 +114,18 @@ export const PermissionCard: React.FC<{
           {busy === 'allow_once' && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
           Allow once
         </Button>
-        <Button className="h-10" disabled={busy !== null} onClick={() => void decide('allow_always')}>
-          {busy === 'allow_always' && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
-          Always allow
-        </Button>
+        {request.canTask && (
+          <Button className="h-10" disabled={busy !== null} onClick={() => void decide('allow_task')} title="Also allows the next steps of this same job, e.g. emailing the invoice to the customer">
+            {busy === 'allow_task' && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+            Allow for this job
+          </Button>
+        )}
+        {request.canAlways !== false && (
+          <Button className="h-10" disabled={busy !== null} onClick={() => void decide('allow_always')}>
+            {busy === 'allow_always' && <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" />}
+            Always allow
+          </Button>
+        )}
         <Button variant="ghost" className="h-10" disabled={busy !== null} onClick={() => void decide('deny')}>
           Don't allow
         </Button>

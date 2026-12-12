@@ -3,8 +3,14 @@ import { ClaudeCodeRunner } from './agent/claudeRunner.js';
 import { CodexRunner } from './agent/codexRunner.js';
 import { AgentOrchestrator } from './agent/orchestrator.js';
 import { ensureWorkspaceInitialized, loadConfig } from './config.js';
+import { syncPermissionsFromPolicy } from './agent/agentSettings.js';
 import { ProviderBrain } from './control/providerAdapter.js';
 import { RuntimeControlPlane } from './control/runtimeState.js';
+import { SelfChatDesk } from './whatsapp/selfChat.js';
+import { ProactiveEngine } from './agent/proactiveEngine.js';
+import { spawn } from 'node:child_process';
+import { KeepAwake } from './system/keepAwake.js';
+import { installCrashGuards, setCrashReporter } from './system/crashGuard.js';
 import { exportSpreadsheets } from './export/spreadsheet.js';
 import { runPreflight } from './preflight/detector.js';
 import { formatPreflightCli, runGuidedCliSetup } from './preflight/setupFlow.js';
@@ -13,10 +19,14 @@ import { BondDatabase } from './storage/db.js';
 import { ControlCenterServer } from './web/server.js';
 import { BaileysGateway, type DirectorySyncResult, type SyncedContactDirectoryItem } from './whatsapp/gateway.js';
 
+installCrashGuards();
+
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
   const config = loadConfig();
   ensureWorkspaceInitialized(config);
+  // Blocked connectors → deny rules in the agent's Claude settings, before anything runs.
+  syncPermissionsFromPolicy(config.agentWorkspaceDir);
 
   if (args.includes('--doctor')) {
     const report = await runPreflight(config);
@@ -105,7 +115,78 @@ async function main(): Promise<void> {
   // Load any previously activated groups into gateway allowlist on startup
   orchestrator.refreshTransportActiveGroups();
 
+  // The Owner's WhatsApp "Message yourself" chat: asks for OKs when away, `@bond …` to talk to the agent.
+  // The agent acting on its own: briefs, inbox/money watch, its follow-ups, nightly backups.
+  const proactive = new ProactiveEngine({
+    db,
+    config,
+    orchestrator,
+    isPaused: () => runtimeState.isMasterPaused(),
+    isRateLimited: () => runtimeState.isRateLimited(),
+  });
+  const selfChat = new SelfChatDesk({ db, transport: gateway, orchestrator, runtime: runtimeState, proactive });
+  selfChat.start();
+  // Messages that were waiting for Claude's usage limit before a restart; and the nightly journal.
+  orchestrator.restoreHeldMessages();
+  orchestrator.startJournal();
+  proactive.start();
+
+  // Background errors go to the activity log (rate-limited) instead of crashing the process.
+  let recentProblems = 0;
+  setInterval(() => (recentProblems = 0), 60_000).unref();
+  setCrashReporter((text) => {
+    console.error(text);
+    if (++recentProblems <= 5) orchestrator.log('warn', 'system', text);
+  });
+
+  // The laptop stays awake while the agent runs (lid closed or idle), except on low battery.
+  const keepAwake = new KeepAwake({ isEnabled: () => db.getSetting('keep_awake') !== 'false' });
+  keepAwake.on('holding', () => orchestrator.log('info', 'system', `Keeping the laptop awake (${keepAwake.status().reason}).`));
+  keepAwake.on('low_battery', (b: { percent: number }) =>
+    orchestrator.alert('low_battery', `Battery at ${b.percent}% and not charging — I'm letting the laptop sleep so it doesn't die. Plug it in and I'll stay awake again.`)
+  );
+  keepAwake.on('failed', (err: Error) => orchestrator.log('warn', 'system', `Couldn't keep the laptop awake: ${err.message}`));
+  keepAwake.start();
+
+  // Alerts also pop up on this computer (WhatsApp may be the thing that's down).
+  const desktopNotify = (text: string) => {
+    try {
+      spawn('notify-send', ['-u', 'critical', '-a', 'Agent Bond', 'Agent Bond', text], { stdio: 'ignore' }).on('error', () => {}).unref();
+    } catch {
+      /* no desktop */
+    }
+  };
+  orchestrator.on('alert', (a: { text: string }) => desktopNotify(a.text));
+
+  // WhatsApp down for more than 3 minutes → tell the Owner here; when it's back, on WhatsApp too.
+  let offlineSince: number | null = null;
+  let offlineAlerted = false;
+  const waWatch = setInterval(() => {
+    if (db.getSetting('whatsapp_enabled') === 'false') return;
+    const up = gateway.getStatus() === 'connected';
+    if (!up) {
+      offlineSince ??= Date.now();
+      if (!offlineAlerted && Date.now() - offlineSince > 3 * 60_000) {
+        offlineAlerted = true;
+        orchestrator.log('error', 'alert', 'WhatsApp has been disconnected for more than 3 minutes.');
+        desktopNotify('WhatsApp has been disconnected for 3+ minutes — the agent can’t see your groups. Run `bond status`, or `bond phone` if it needs a new QR scan.');
+      }
+    } else if (offlineSince) {
+      const mins = Math.round((Date.now() - offlineSince) / 60_000);
+      if (offlineAlerted) {
+        orchestrator.emit('alert', { kind: 'whatsapp_back', text: `WhatsApp was down for ${mins} min and is back now. I'm catching up on what I missed.` });
+      }
+      offlineSince = null;
+      offlineAlerted = false;
+    }
+  }, 30_000);
+  waWatch.unref();
+
   gateway.on('routed_message', ({ route, message }) => {
+    if (route.kind === 'owner_self_chat') {
+      void selfChat.handleIncoming(message).catch((err) => orchestrator.log('error', 'whatsapp', `Self-chat: ${String(err)}`));
+      return;
+    }
     void orchestrator.handleRoutedMessage(route, message);
   });
 
@@ -161,6 +242,21 @@ async function main(): Promise<void> {
   }, 1000);
   loopWatchdog.unref();
 
+  // Taps on the answer polls, and 👍 / 👎 reactions, in your WhatsApp self-chat.
+  gateway.on('poll_vote', (v: Parameters<SelfChatDesk['handlePollVote']>[0]) => {
+    void selfChat.handlePollVote(v).catch((err) => orchestrator.log('error', 'whatsapp', `Poll answer: ${String(err)}`));
+  });
+  gateway.on('reaction', (r: { targetId: string; emoji: string }) => {
+    void selfChat.handleReaction(r).catch((err) => orchestrator.log('error', 'whatsapp', `Reaction: ${String(err)}`));
+  });
+
+  gateway.on('caught_up', ({ count }: { count: number }) => {
+    orchestrator.log('info', 'whatsapp', `Picked up ${count} message${count === 1 ? '' : 's'} WhatsApp held while I was offline.`);
+  });
+  gateway.on('receive_stalled', ({ silentForMs }: { silentForMs: number }) => {
+    orchestrator.log('warn', 'whatsapp', `WhatsApp stopped delivering messages (nothing for ${Math.round(silentForMs / 60_000)} min) — reconnecting to collect them.`);
+  });
+
   gateway.on('logged_out', () => {
     orchestrator.log(
       'error',
@@ -179,12 +275,15 @@ async function main(): Promise<void> {
       preflight = r;
     },
     scheduler,
+    selfChat,
+    proactive,
+    keepAwake,
   });
 
   const bound = await webServer.start();
   scheduler.start();
   console.log(`\nAgent Bond v2 Control Center -> http://${bound.host}:${bound.port}`);
-  console.log(`Auth Token -> ${config.webAuthToken}`);
+  console.log('Sign in: run `bond open` (or `bond phone` for your phone).');
   if (db.listSyncedGroups(true).length === 0 && !config.targetGroupJid) {
     console.log('No WhatsApp groups activated yet — open the Web UI, scan QR, and click Activate on your work groups.');
   }
@@ -205,6 +304,10 @@ async function main(): Promise<void> {
     }, 8000).unref();
     clearInterval(loopWatchdog);
     scheduler.stop();
+    proactive.stop();
+    keepAwake.stop();
+    clearInterval(waWatch);
+    orchestrator.stopJournal();
     await gateway.stop();
     await webServer.stop();
     db.close();

@@ -232,6 +232,22 @@ describe('Phase 4: Private Web Control Center & Excel/CSV Exports', () => {
       });
       expect(blocked.status).toBe(500);
 
+      // One-time sign-in link (`bond open`): needs the token to mint, works once, gives a 30-day session.
+      expect((await fetch(`${base}/api/login-link`, { method: 'POST' })).status).toBe(401);
+      const link = (await (await fetch(`${base}/api/login-link`, { method: 'POST', headers: authHeaders })).json()) as { path: string };
+      expect(link.path).toMatch(/^\/login\/[A-Za-z0-9_-]{20,}$/);
+      const first = await fetch(`${base}${link.path}`, { redirect: 'manual' });
+      expect(first.status).toBe(302);
+      expect(first.headers.get('location')).toBe('/');
+      const cookie = first.headers.get('set-cookie') ?? '';
+      expect(cookie).toMatch(/HttpOnly/);
+      expect(cookie).toMatch(/Max-Age=2592000/);
+      const viaCookie = await fetch(`${base}/api/status`, { headers: { Cookie: cookie.split(';')[0] } });
+      expect(viaCookie.status).toBe(200);
+      const again = await fetch(`${base}${link.path}`, { redirect: 'manual' });
+      expect(again.headers.get('location')).toBe('/?login=expired');
+      expect(again.headers.get('set-cookie')).toBeNull();
+
       // Export CSV works
       const csvRes = await fetch(`${base}/api/export/csv`, { headers: authHeaders });
       expect(csvRes.status).toBe(200);
