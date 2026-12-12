@@ -372,8 +372,7 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
                       ) : (
                         <>
                           Replies and permissions that need you go to your “Message yourself” chat. Answer there with <b>ok</b> /{' '}
-                          <b>no</b>, or start a message with <b>#</b> to ask me something. Prefer no #? Pick a Bond Desk group on the
-                          Groups page.
+                          <b>no</b>, or start a message with <b>#</b> to ask me something. Prefer no #? Choose a Bond Desk above.
                         </>
                       )}
                     </div>
@@ -544,8 +543,8 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
           <Card title={<CardTitle icon={<ShieldCheck className="h-4 w-4" aria-hidden="true" />}>Allowed without asking</CardTitle>}>
             <ul className="m-0 -mt-1 flex list-none flex-col gap-2 p-0 text-[13px] text-zinc-700">
               <li>
-                <b className="font-semibold">Looking things up, drafts and edits</b> — just done in your private chats (here,{' '}
-                <code>#</code> on WhatsApp, schedules). In groups everything asks you, so members can’t pull your inbox into the chat.
+                <b className="font-semibold">Looking things up, drafts and edits</b> — just done in your private chats (here,
+                your Bond Desk on WhatsApp, schedules). In groups everything asks you, so members can’t pull your inbox into the chat.
               </li>
               <li className="text-rose-800">
                 <b className="font-semibold">Money, sending, sharing, deleting</b> — asked every single time. Stripe changes, sending

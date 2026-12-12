@@ -976,6 +976,8 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     const sent = await this.sock.sendMessage(jid, { text }, quoted ? { quoted } : undefined);
     const id = sent?.key?.id ?? null;
     if (id) this.markSentMessageId(id);
+    // Edits and swipe-replies to this message must go to the chat it was sent in.
+    if (id && sent) this.cacheRawMessage(id, sent);
     return id;
   }
 
