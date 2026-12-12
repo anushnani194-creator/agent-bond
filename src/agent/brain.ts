@@ -19,6 +19,8 @@ export interface AgentRunContext {
   ownerInstruction?: string;
   /** True when the sender @mentioned the bot or replied to it/the Owner directly. */
   directlyAddressed?: boolean;
+  /** This message came in while the agent was answering an earlier one here; this was that reply. */
+  answeredJustBefore?: string;
   /** Private question from the Owner in the web chat (not tied to one group). */
   ownerChat?: {
     question: string;
@@ -294,6 +296,16 @@ export function buildAgentPrompt(ctx: AgentRunContext): string {
     );
   }
 
+  if (ctx.answeredJustBefore) {
+    lines.push(
+      '',
+      '=== THIS CAME IN WHILE YOU WERE ANSWERING ===',
+      'You were still answering an earlier message in this chat when the message below arrived. Your answer to it was:',
+      `"${ctx.answeredJustBefore}"`,
+      'Never repeat that. Reply only with what is new; if your earlier reply already covers it, set should_reply: false.'
+    );
+  }
+
   const history = ctx.continueSession ? ctx.recentHistory.slice(-6) : ctx.recentHistory;
   const triggerText = textVersionOf(ctx.message.attachmentPath);
   lines.push(
@@ -327,7 +339,7 @@ export function buildAgentPrompt(ctx: AgentRunContext): string {
 function buildOwnerChatPrompt(ctx: AgentRunContext): string {
   const oc = ctx.ownerChat!;
   return [
-    'The Owner is talking to you privately (in the Agent Bond app or their WhatsApp self-chat) — not in any group.',
+    'The Owner is talking to you privately (in the Agent Bond app, their WhatsApp Bond Desk, or their self-chat) — not in any team group.',
     nowLine(),
     ...COMMON_RULES,
     ...PRIVATE_ABILITIES,

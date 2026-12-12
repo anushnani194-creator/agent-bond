@@ -51,7 +51,19 @@ export interface StatusPayload {
     totalContacts: number;
     pendingApprovals: number;
     pendingPermissions: number;
+    missedMessages?: number;
   };
+}
+
+/** A message Bond couldn't answer: it kept failing, or it came in while Bond was offline too long. */
+export interface MissedMessageView {
+  taskId: number;
+  groupJid: string;
+  groupSubject: string;
+  senderName: string;
+  text: string;
+  sentAtMs: number | null;
+  reason: string;
 }
 
 export interface SyncedGroup {
@@ -259,6 +271,10 @@ export interface AgentOverview {
   fallbackEnabled: boolean;
   rateLimitedUntil: string | null;
   whatsappAsk: { enabled: boolean; graceMs: number; available: boolean };
+  /** The Bond Desk group (null = the agent uses your "Message yourself" chat). */
+  desk: { jid: string; subject: string; participantCount: number; warning: string | null } | null;
+  /** Groups with only you in them that can become the Bond Desk. */
+  deskCandidates: Array<{ jid: string; subject: string }>;
   providers: Record<AgentProvider, ProviderInfo>;
   whatsapp: {
     enabled: boolean;

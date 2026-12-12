@@ -16,6 +16,9 @@ import type {
   GroupMessageRecord,
   ScheduledJobRecord,
   SyncedGroupRecord,
+  TaskJob,
+  TaskJobKind,
+  TaskRecord,
 } from '../types.js';
 import {
   detectMentionOrReply,
@@ -30,7 +33,7 @@ import { allowTools, describeTool } from './agentSettings.js';
 import { isAutoAllowedInPrivate, readPolicy, rememberTools, taskAllowedTools } from './toolPolicy.js';
 import { addFollowUps, closeFollowUps, listFollowUps, logProactive, recentProactive, setTrusted, trustedSender, listTrusted } from './proactive.js';
 import { isRateLimitError, limitResetAt, type AgentBrain, type AgentResult, type AgentRunContext } from './brain.js';
-import { SequentialQueue } from './queue.js';
+import { LaneQueue } from './queue.js';
 import { triageGroupMessage } from './triage.js';
 
 export interface OrchestratorDeps {
@@ -41,6 +44,8 @@ export interface OrchestratorDeps {
   runtimeState: RuntimeControlPlane;
   getTranscriberOptions: () => TranscriberOptions;
   onDataChanged?: () => Promise<void> | void;
+  /** Waits before trying a failed run again (default 10 s, then 30 s). */
+  retryDelaysMs?: number[];
 }
 
 export interface OwnerCommandResult {
@@ -82,14 +87,23 @@ export const OWNER_PREVIEW_REASON = 'Owner command preview';
 /** allow_task: allow it and anything else the same job needs (incl. send/money) for this one run. */
 export type PermissionDecision = 'allow_once' | 'allow_task' | 'allow_always' | 'deny';
 
-interface BurstBufferEntry {
-  timer: NodeJS.Timeout;
-  messages: GroupMessageRecord[];
-  group: SyncedGroupRecord | null;
-  directlyAddressed: boolean;
+/** A member's task that hasn't started yet: their next message joins it instead of becoming a new one. */
+interface OpenTask {
+  taskId: number;
+  timer: NodeJS.Timeout | null;
+  done: Promise<void> | null;
 }
 
+/** Messages older than this (Bond was offline) are not answered on their own — they go to Needs me. */
+export const STALE_MESSAGE_MS = 2 * 60 * 60_000;
+/** Runs per task, counting the first one. */
+const MAX_ATTEMPTS = 3;
+const PRIORITY_KINDS = new Set<TaskJobKind>(['summon', 'owner_cmd']);
+
 interface TaskOptions {
+  kind?: TaskJobKind;
+  /** Bond's reply to the earlier message it was answering when this one arrived. */
+  previousReply?: string | null;
   group?: SyncedGroupRecord | null;
   ownerInstruction?: string;
   directlyAddressed?: boolean;
@@ -113,10 +127,19 @@ const NO_ACK: AckHandle = { cancel: () => {}, triggerNow: async () => false };
  * run the CLI brain → send the reply, hold it for the Owner, or ask the Owner for a tool permission.
  */
 export class AgentOrchestrator extends EventEmitter {
-  public readonly queue = new SequentialQueue();
+  /** One line per chat; two team chats at once; the Owner's jobs first. */
+  public readonly queue = new LaneQueue(2);
   public readonly responder: HumanResponder;
   public readonly runtimeState: RuntimeControlPlane;
-  private readonly burstBuffers = new Map<string, BurstBufferEntry>();
+  /** Per group + sender: the task their next message joins (until it starts). */
+  private readonly openTasks = new Map<string, OpenTask>();
+  /** Per group + sender: the Needs-me item that more old messages (caught up after being offline) join. */
+  private readonly openMissed = new Map<string, number>();
+  /** Task running in each lane right now. */
+  private readonly runningTask = new Map<string, number>();
+  /** Tasks this process has already scheduled (so recovery never runs one twice). */
+  private readonly liveTasks = new Set<number>();
+  private dataChain: Promise<void> = Promise.resolve();
 
   constructor(private readonly deps: OrchestratorDeps) {
     super();
@@ -301,6 +324,8 @@ export class AgentOrchestrator extends EventEmitter {
 
   public async handleRoutedMessage(route: MessageRoute, msg: IncomingNormalizedMessage): Promise<void> {
     if (route.kind === 'ignored') return;
+    // Seen before (WhatsApp hands some messages over again after a restart): its task already exists.
+    if (this.deps.db.getMessageByWaId(msg.waMessageId)) return;
     if (route.kind === 'owner_group_message') {
       await this.handleOwnerGroupMessage(msg);
       return;
@@ -326,11 +351,14 @@ export class AgentOrchestrator extends EventEmitter {
     if (!summon || this.runtimeState.isMasterPaused()) return;
 
     const group = this.deps.db.getSyncedGroup(saved.groupJid);
-    const task = this.deps.db.createTask({ messageId: saved.id, waMessageId: saved.waMessageId, groupJid: saved.groupJid, status: 'queued' });
+    const job: TaskJob = { kind: 'summon', messageIds: [saved.id], ownerInstruction: summon[1].trim(), sendDirect: true };
+    if (this.isStale(saved)) {
+      this.addMissed(saved, job, this.offlineReason(saved));
+      return;
+    }
+    const task = this.createJobTask(saved, job);
     this.log('info', 'owner', `You summoned the agent with ${prefix} in ${group?.subject ?? saved.groupJid}.`);
-    await this.queue.enqueue(`task-${task.id}`, () =>
-      this.processTask(task.id, saved, { group, ownerInstruction: summon[1].trim(), sendDirect: true })
-    );
+    await this.enqueueTask(task);
   }
 
   private async handleMemberGroupMessage(msg: IncomingNormalizedMessage): Promise<void> {
@@ -353,59 +381,265 @@ export class AgentOrchestrator extends EventEmitter {
     const isReplyToOwner = Boolean((group ? group.replyToOwnerTriggers : true) && (msg.isReplyToOwner || detected.isReplyToOwner));
     const directlyAddressed = isMentioned || isReplyToOwner;
 
-    if ((group?.triggerMode ?? 'all_work') === 'mention_only' && !directlyAddressed) return;
+    const burstKey = `${saved.groupJid}::${saved.senderJid}`;
+    // "@bond send the invoice" … "for March please": the follow-up joins their task even unaddressed.
+    if ((group?.triggerMode ?? 'all_work') === 'mention_only' && !directlyAddressed && !this.openTasks.has(burstKey)) return;
 
     // Cheap pre-filter: "ok", "thanks", stickers… never cost an agent run unless the agent was addressed.
     const triage = triageGroupMessage({ mediaType: saved.mediaType, body: saved.body, transcript: saved.transcript });
-    const burstKey = `${saved.groupJid}::${saved.senderJid}`;
-    // A short follow-up ("for March please") belongs to the sender's open burst, so keep it.
-    if (!directlyAddressed && !triage.invokeClaude && !this.burstBuffers.has(burstKey)) {
+    // A short follow-up ("for March please") belongs to the sender's task that hasn't started, so keep it.
+    if (!directlyAddressed && !triage.invokeClaude && !this.openTasks.has(burstKey)) {
       this.log('debug', 'triage', `Skipped casual message (${triage.reason}).`, { messageId: saved.id });
       return;
     }
 
-    // Bundle rapid-fire messages from one sender into a single agent run.
-    const debounceMs = Math.max(0, this.runtimeState.getDebounceMs());
-    if (debounceMs === 0) {
-      await this.enqueueMemberTask(saved, group, directlyAddressed);
+    if (this.isStale(saved)) {
+      const missedId = this.openMissed.get(burstKey);
+      const missed = missedId ? this.deps.db.getTaskById(missedId) : null;
+      if (missed?.needsOwner && missed.job) {
+        this.deps.db.updateTask(missed.id, { job: { ...missed.job, messageIds: [...missed.job.messageIds, saved.id] } });
+      } else {
+        const task = this.addMissed(saved, { kind: 'member', messageIds: [saved.id], directlyAddressed }, this.offlineReason(saved));
+        this.openMissed.set(burstKey, task.id);
+      }
       return;
     }
-    const key = burstKey;
-    const existing = this.burstBuffers.get(key);
-    if (existing) {
-      clearTimeout(existing.timer);
-      existing.messages.push(saved);
-      existing.directlyAddressed ||= directlyAddressed;
-      existing.timer = setTimeout(() => void this.flushBurst(key), debounceMs);
-    } else {
-      this.burstBuffers.set(key, {
-        timer: setTimeout(() => void this.flushBurst(key), debounceMs),
-        messages: [saved],
-        group,
-        directlyAddressed,
+
+    // Rapid-fire messages from one sender are answered together, in one run. The task is saved
+    // straight away, so a restart during the wait loses nothing.
+    const debounceMs = Math.max(0, this.runtimeState.getDebounceMs());
+    const open = this.openTasks.get(burstKey);
+    const openTask = open ? this.deps.db.getTaskById(open.taskId) : null;
+    if (open && openTask?.job) {
+      this.deps.db.updateTask(openTask.id, {
+        job: { ...openTask.job, messageIds: [...openTask.job.messageIds, saved.id], directlyAddressed: openTask.job.directlyAddressed || directlyAddressed },
+        ...(open.timer ? { notBeforeMs: Date.now() + debounceMs } : {}),
       });
+      if (open.timer) {
+        clearTimeout(open.timer);
+        open.timer = setTimeout(() => void this.startOpenTask(burstKey), debounceMs);
+      }
+      this.log('info', 'queue', `${saved.senderName} added to their message — answering both together.`, { taskId: openTask.id });
+      await open.done;
+      return;
+    }
+
+    const busyWith = this.runningTask.get(saved.groupJid);
+    const task = this.createJobTask(
+      saved,
+      { kind: 'member', messageIds: [saved.id], directlyAddressed, ...(busyWith ? { afterTaskId: busyWith } : {}) },
+      debounceMs > 0 ? Date.now() + debounceMs : null
+    );
+    this.log('info', 'queue', `Looking at a message from ${saved.senderName}.`, { taskId: task.id, groupJid: saved.groupJid });
+    const entry: OpenTask = { taskId: task.id, timer: null, done: null };
+    this.openTasks.set(burstKey, entry);
+    if (debounceMs === 0) {
+      await this.startOpenTask(burstKey);
+      return;
+    }
+    entry.timer = setTimeout(() => void this.startOpenTask(burstKey), debounceMs);
+  }
+
+  /** Stops the timers (Bond is shutting down). Waiting tasks stay saved and are picked up on the next start. */
+  public shutdown(): void {
+    for (const entry of this.openTasks.values()) if (entry.timer) clearTimeout(entry.timer);
+    this.openTasks.clear();
+    if (this.limitTimer) clearTimeout(this.limitTimer);
+    this.limitTimer = null;
+    this.stopJournal();
+  }
+
+  /** Sends every waiting burst to the queue now and waits until they are answered. */
+  public async flushAllBursts(): Promise<void> {
+    await Promise.all([...this.openTasks.keys()].map((key) => this.startOpenTask(key)));
+  }
+
+  /** The wait for more messages is over: queue the task (it still takes new messages until it starts). */
+  private startOpenTask(key: string): Promise<void> {
+    const entry = this.openTasks.get(key);
+    if (!entry) return Promise.resolve();
+    if (entry.timer) clearTimeout(entry.timer);
+    entry.timer = null;
+    if (!entry.done) {
+      const task = this.deps.db.getTaskById(entry.taskId);
+      entry.done = task
+        ? this.enqueueTask(task, () => {
+            if (this.openTasks.get(key) === entry) this.openTasks.delete(key);
+          })
+        : Promise.resolve();
+    }
+    return entry.done;
+  }
+
+  private createJobTask(message: GroupMessageRecord, job: TaskJob, notBeforeMs: number | null = null): TaskRecord {
+    return this.deps.db.createTask({
+      messageId: message.id,
+      waMessageId: message.waMessageId,
+      groupJid: message.groupJid,
+      status: 'queued',
+      lane: message.groupJid,
+      job,
+      notBeforeMs,
+    });
+  }
+
+  /** Puts a saved task in its chat's line. `onStart` runs the moment it leaves the line. */
+  private enqueueTask(task: TaskRecord, onStart?: () => void): Promise<void> {
+    this.liveTasks.add(task.id);
+    const priority = task.job ? PRIORITY_KINDS.has(task.job.kind) : false;
+    return this.queue
+      .enqueue(
+        task.lane ?? task.groupJid,
+        `task-${task.id}`,
+        async () => {
+          onStart?.();
+          await this.runStoredTask(task.id);
+        },
+        { priority }
+      )
+      .finally(() => this.liveTasks.delete(task.id));
+  }
+
+  /** Runs a task from what is saved in the database — the same way after a restart as before it. */
+  private async runStoredTask(taskId: number): Promise<void> {
+    const db = this.deps.db;
+    const task = db.getTaskById(taskId);
+    if (!task?.job || (task.status !== 'queued' && task.status !== 'processing')) return;
+    const job = task.job;
+    const messages = job.messageIds.map((id) => db.getMessageById(id)).filter((m): m is GroupMessageRecord => m !== null);
+    if (messages.length === 0) {
+      this.finishTask(taskId, 'failed', { errorMessage: 'The message is no longer saved.' });
+      return;
+    }
+    const message = bundleMessages(messages);
+    const previous = job.afterTaskId ? db.getTaskById(job.afterTaskId) : null;
+    const lane = task.lane ?? task.groupJid;
+    this.runningTask.set(lane, taskId);
+    try {
+      await this.processTask(taskId, message, {
+        kind: job.kind,
+        group: db.getSyncedGroup(message.groupJid),
+        directlyAddressed: job.directlyAddressed,
+        ownerInstruction: job.ownerInstruction,
+        sendDirect: job.sendDirect,
+        forceApproval: job.forceApproval,
+        ownerPreview: job.ownerPreview,
+        previousReply: previous?.groupReply ?? null,
+      });
+    } finally {
+      if (this.runningTask.get(lane) === taskId) this.runningTask.delete(lane);
     }
   }
 
-  public async flushAllBursts(): Promise<void> {
-    for (const key of Array.from(this.burstBuffers.keys())) await this.flushBurst(key);
+  // ------------------------------------------------------------------ messages Bond couldn't answer
+
+  private isStale(message: GroupMessageRecord, now = Date.now()): boolean {
+    return now - message.timestampMs > STALE_MESSAGE_MS;
   }
 
-  private async flushBurst(key: string): Promise<void> {
-    const entry = this.burstBuffers.get(key);
-    if (!entry) return;
-    clearTimeout(entry.timer);
-    this.burstBuffers.delete(key);
-    const last = entry.messages[entry.messages.length - 1];
-    const join = (pick: (m: GroupMessageRecord) => string | null) => entry.messages.map(pick).filter(Boolean).join('\n');
-    const bundled: GroupMessageRecord = { ...last, body: join((m) => m.body) || last.body, transcript: join((m) => m.transcript) || last.transcript };
-    await this.enqueueMemberTask(bundled, entry.group, entry.directlyAddressed);
+  private offlineReason(message: GroupMessageRecord, now = Date.now()): string {
+    return `It came in ${agoText(now - message.timestampMs)} while I was offline, so I didn't answer it on my own.`;
   }
 
-  private async enqueueMemberTask(saved: GroupMessageRecord, group: SyncedGroupRecord | null, directlyAddressed = false): Promise<void> {
-    const task = this.deps.db.createTask({ messageId: saved.id, waMessageId: saved.waMessageId, groupJid: saved.groupJid, status: 'queued' });
-    this.log('info', 'queue', `Looking at a message from ${saved.senderName}.`, { taskId: task.id, groupJid: saved.groupJid });
-    await this.queue.enqueue(`task-${task.id}`, () => this.processTask(task.id, saved, { group, directlyAddressed }));
+  /** A message Bond won't answer by itself: it goes to Needs me for the Owner to decide. */
+  private addMissed(message: GroupMessageRecord, job: TaskJob, reason: string): TaskRecord {
+    const task = this.createJobTask(message, job);
+    this.markMissed(task.id, reason);
+    return this.deps.db.getTaskById(task.id)!;
+  }
+
+  private markMissed(taskId: number, reason: string): void {
+    this.finishTask(taskId, 'failed', { errorMessage: reason, needsOwner: true });
+    const task = this.deps.db.getTaskById(taskId);
+    const message = task ? this.deps.db.getMessageById(task.job?.messageIds.at(-1) ?? task.messageId) : null;
+    const where = task ? this.deps.db.getSyncedGroup(task.groupJid)?.subject ?? 'a group' : 'a group';
+    this.log('warn', 'queue', `Couldn't answer ${message?.senderName ?? 'a message'} in ${where}: ${reason}`, { taskId });
+    this.emit('missed_changed');
+    this.alert(`missed:${task?.groupJid ?? ''}`, `I didn't answer ${message?.senderName ?? 'someone'} in ${where}. ${reason} It's in Needs me — tap Answer now or Dismiss.`);
+  }
+
+  /** Needs me → Answer now: run it as if it had just arrived. */
+  public answerMissed(taskId: number): boolean {
+    const task = this.deps.db.getTaskById(taskId);
+    if (!task?.needsOwner) return false;
+    const job = task.job ?? legacyJob(this.deps.db, task);
+    if (!job) return false;
+    this.deps.db.updateTask(taskId, { needsOwner: false, status: 'queued', attempts: 0, errorMessage: null, finishedAt: null, job, notBeforeMs: null });
+    for (const [key, id] of this.openMissed) if (id === taskId) this.openMissed.delete(key);
+    this.emit('missed_changed');
+    void this.enqueueTask(this.deps.db.getTaskById(taskId)!).catch((err) => this.log('error', 'queue', `Answer now failed: ${String(err)}`));
+    return true;
+  }
+
+  public dismissMissed(taskId: number): boolean {
+    const task = this.deps.db.getTaskById(taskId);
+    if (!task?.needsOwner) return false;
+    this.deps.db.updateTask(taskId, { needsOwner: false, status: 'ignored', internalNotes: 'Dismissed by the Owner.' });
+    for (const [key, id] of this.openMissed) if (id === taskId) this.openMissed.delete(key);
+    this.emit('missed_changed');
+    return true;
+  }
+
+  /**
+   * After a restart: tasks that were waiting or running are picked up again. A reply that already went
+   * out is never sent twice; messages older than 2 hours go to Needs me instead of a late answer.
+   */
+  public recoverUnfinishedTasks(now = Date.now()): { resumed: number; missed: number } {
+    const db = this.deps.db;
+    const held = new Set([...this.heldByGroup.values()].map((h) => h.taskId));
+    let resumed = 0;
+    let missed = 0;
+    for (const task of db.listUnfinishedTasks()) {
+      if (held.has(task.id) || this.liveTasks.has(task.id)) continue;
+      if (task.finalReplySent) {
+        this.finishTask(task.id, 'completed', { internalNotes: 'The reply went out before a restart.' });
+        continue;
+      }
+      const job = task.job ?? legacyJob(db, task);
+      // A draft the Owner asked for in the chat: they get told there, and can simply ask again.
+      if (!job || job.kind === 'owner_cmd') {
+        this.finishTask(task.id, 'failed', { errorMessage: 'Interrupted by a restart.' });
+        continue;
+      }
+      const messages = job.messageIds.map((id) => db.getMessageById(id)).filter((m): m is GroupMessageRecord => m !== null);
+      if (messages.length === 0) {
+        this.finishTask(task.id, 'failed', { errorMessage: 'The message is no longer saved.' });
+        continue;
+      }
+      const attempts = task.status === 'processing' ? task.attempts + 1 : task.attempts;
+      const newest = messages[messages.length - 1];
+      if (this.isStale(newest, now)) {
+        db.updateTask(task.id, { job, attempts });
+        this.markMissed(task.id, this.offlineReason(newest, now));
+        missed++;
+        continue;
+      }
+      if (attempts >= MAX_ATTEMPTS) {
+        db.updateTask(task.id, { job, attempts });
+        this.markMissed(task.id, `I was restarted in the middle of it ${attempts} times, so I stopped trying.`);
+        missed++;
+        continue;
+      }
+      db.updateTask(task.id, { status: 'queued', attempts, job });
+      const fresh = db.getTaskById(task.id)!;
+      const wait = Math.max(0, (task.notBeforeMs ?? 0) - now);
+      this.liveTasks.add(task.id);
+      const start = () => void this.enqueueTask(fresh).catch((err) => this.log('error', 'queue', `Resuming task #${task.id} failed: ${String(err)}`));
+      if (wait > 0) setTimeout(start, wait).unref?.();
+      else start();
+      resumed++;
+    }
+    if (resumed || missed) {
+      this.log('info', 'queue', `After the restart: picked up ${resumed} unanswered message${resumed === 1 ? '' : 's'}${missed ? `, ${missed} went to Needs me` : ''}.`);
+    }
+    return { resumed, missed };
+  }
+
+  /** Called when the data behind the spreadsheets changed (one export at a time). */
+  private dataChanged(): Promise<void> {
+    const next = this.dataChain.then(() => this.deps.onDataChanged?.());
+    this.dataChain = next.catch(() => {});
+    return next;
   }
 
   private async persistMessageWithMedia(
@@ -484,6 +718,7 @@ export class AgentOrchestrator extends EventEmitter {
       groupTone: group?.toneInstructions || undefined,
       ownerInstruction: opts.ownerInstruction,
       directlyAddressed: opts.directlyAddressed,
+      ...(opts.previousReply ? { answeredJustBefore: opts.previousReply } : {}),
       trust: message.role === 'owner' || opts.ownerInstruction ? 'owner' : 'group',
       trustedSender: message.role !== 'owner' ? trustedSender(this.deps.db, message.senderJid)?.name ?? (undefined as string | undefined) : undefined,
       model: !opts.ownerInstruction && !message.attachmentPath && isSmallTalk(message.body) ? 'haiku' : undefined,
@@ -650,8 +885,7 @@ export class AgentOrchestrator extends EventEmitter {
       body: `[Follow-up] ${instruction}`,
       timestampMs: Date.now(),
     });
-    const task = this.deps.db.createTask({ messageId: message.id, waMessageId: message.waMessageId, groupJid, status: 'queued' });
-    await this.queue.enqueue(`followup-task-${task.id}`, () => this.processTask(task.id, message, { group, ownerInstruction: instruction }));
+    await this.enqueueTask(this.createJobTask(message, { kind: 'followup', messageIds: [message.id], ownerInstruction: instruction }));
   }
 
   /** Something is broken that the Owner must know about (once every 6 hours per kind). */
@@ -719,10 +953,11 @@ export class AgentOrchestrator extends EventEmitter {
       return;
     }
     const group = opts.group ?? this.deps.db.getSyncedGroup(message.groupJid);
+    const before = this.deps.db.getTaskById(taskId);
     this.deps.db.updateTask(taskId, { status: 'processing', startedAt: new Date().toISOString() });
 
-    // Members who wait long get a short human "checking on this" (the Owner never does).
-    const ack: AckHandle = opts.ownerInstruction
+    // Members who wait long get a short human "checking on this" (the Owner never does), only once.
+    const ack: AckHandle = opts.ownerInstruction || before?.ackSent
       ? NO_ACK
       : this.responder.startDelayedAck({
           groupJid: message.groupJid,
@@ -743,8 +978,31 @@ export class AgentOrchestrator extends EventEmitter {
       }
       ack.cancel();
       const errMsg = err instanceof Error ? err.message : String(err);
-      this.finishTask(taskId, 'failed', { errorMessage: errMsg });
-      this.log('error', 'agent', `The agent could not finish: ${errMsg}`, { taskId });
+      const task = this.deps.db.getTaskById(taskId);
+      if (task?.finalReplySent) {
+        this.finishTask(taskId, 'completed', { errorMessage: `Replied, but then: ${errMsg}` });
+        this.log('warn', 'agent', `Replied, but then something failed: ${errMsg}`, { taskId });
+        return;
+      }
+      const attempts = (task?.attempts ?? 0) + 1;
+      if (shouldRetry(errMsg, attempts)) {
+        const delays = this.deps.retryDelaysMs ?? [10_000, 30_000];
+        const delay = delays[Math.min(attempts - 1, delays.length - 1)] ?? 0;
+        this.deps.db.updateTask(taskId, { attempts, status: 'queued', errorMessage: errMsg });
+        this.log('warn', 'agent', `Trying again in ${Math.round(delay / 1000)}s (attempt ${attempts + 1} of ${MAX_ATTEMPTS}) — ${errMsg}`, { taskId });
+        if (delay > 0) await new Promise((r) => setTimeout(r, delay));
+        await this.processTask(taskId, message, opts);
+        return;
+      }
+      this.deps.db.updateTask(taskId, { attempts });
+      // A draft the Owner asked for in the chat: the chat tells them it failed.
+      if (opts.ownerPreview) {
+        this.finishTask(taskId, 'failed', { errorMessage: errMsg });
+        this.log('error', 'agent', `The agent could not finish: ${errMsg}`, { taskId });
+        return;
+      }
+      const why = plainError(errMsg);
+      this.markMissed(taskId, attempts > 1 ? `It failed ${attempts} times: ${why}` : `It failed: ${why}`);
     }
   }
 
@@ -761,7 +1019,7 @@ export class AgentOrchestrator extends EventEmitter {
   private finishTask(
     taskId: number,
     status: 'completed' | 'ignored' | 'failed',
-    extra: { internalNotes?: string; errorMessage?: string; groupReply?: string | null; finalReplySent?: boolean; skillUsed?: string | null } = {}
+    extra: { internalNotes?: string; errorMessage?: string; groupReply?: string | null; finalReplySent?: boolean; skillUsed?: string | null; needsOwner?: boolean } = {}
   ): void {
     this.deps.db.updateTask(taskId, { status, ...extra, finishedAt: new Date().toISOString() });
   }
@@ -797,7 +1055,7 @@ export class AgentOrchestrator extends EventEmitter {
       ack.cancel();
       this.finishTask(taskId, 'ignored', { internalNotes: output.internal_notes, skillUsed: output.skill_used });
       if (doc) this.deps.db.updateDocumentStatus(doc.id, 'ignored');
-      await this.deps.onDataChanged?.();
+      await this.dataChanged();
       return;
     }
 
@@ -823,10 +1081,12 @@ export class AgentOrchestrator extends EventEmitter {
         quotedWaMessageId: message.role === 'member' ? message.waMessageId : undefined,
         sendTypingIndicator: this.deps.config.sendTypingIndicator,
       });
+      // Recorded the moment it's out, so a retry or a restart never sends it twice.
+      this.deps.db.updateTask(taskId, { finalReplySent: true, groupReply: reply });
       await this.sendFilesToGroup(message.groupJid, this.agentFiles(output));
       if (doc) this.deps.db.updateDocumentStatus(doc.id, 'auto_approved');
       this.finishTask(taskId, 'completed', { groupReply: reply, finalReplySent: true, internalNotes: output.internal_notes, skillUsed: output.skill_used });
-      await this.deps.onDataChanged?.();
+      await this.dataChanged();
       this.emit('task_completed', { taskId });
       return;
     }
@@ -850,7 +1110,7 @@ export class AgentOrchestrator extends EventEmitter {
     if (!ownerAlreadyReplied && !opts.forceApproval) await ack.triggerNow();
     else ack.cancel();
     this.deps.db.updateTask(taskId, { status: 'awaiting_approval', groupReply: reply, skillUsed: output.skill_used, internalNotes: output.internal_notes });
-    await this.deps.onDataChanged?.();
+    await this.dataChanged();
     this.emit(opts.ownerPreview ? 'preview_created' : 'approval_created', approval);
   }
 
@@ -967,9 +1227,14 @@ export class AgentOrchestrator extends EventEmitter {
     this.deps.db.setSetting('held_until_limit', 'null');
     if (held.length === 0) return;
     this.log('info', 'agent', `Usage limit reset — answering ${held.length} waiting conversation${held.length > 1 ? 's' : ''}.`);
-    for (const h of held) {
-      await this.queue.enqueue(`held-${h.taskId}`, () => this.processTask(h.taskId, h.message, h.opts));
-    }
+    await Promise.all(
+      held.map((h) => {
+        const task = this.deps.db.getTaskById(h.taskId);
+        return task?.job
+          ? this.enqueueTask(task)
+          : this.queue.enqueue(h.message.groupJid, `held-${h.taskId}`, () => this.processTask(h.taskId, h.message, h.opts));
+      })
+    );
   }
 
   // ------------------------------------------------------------------ the daily journal
@@ -1104,7 +1369,8 @@ export class AgentOrchestrator extends EventEmitter {
         : `The Owner declined: ${labels}. Do not use it. Finish as well as you can without it (say the Owner will follow up if needed), then return the final JSON.`,
     };
 
-    await this.queue.enqueue(`permission-${id}`, async () => {
+    const laneMessage = req.origin !== 'owner_chat' && req.messageId ? this.deps.db.getMessageById(req.messageId) : null;
+    await this.queue.enqueue(laneMessage?.groupJid ?? 'owner', `permission-${id}`, async () => {
       if (req.origin === 'owner_chat') {
         try {
           const output = await this.runBrain({ ...this.emptyContext(), trust: 'owner', resume }, 'owner');
@@ -1128,7 +1394,7 @@ export class AgentOrchestrator extends EventEmitter {
         this.finishTask(req.taskId, 'failed', { errorMessage: errMsg });
         this.log('error', 'agent', `The agent could not finish after your answer: ${errMsg}`);
       }
-    });
+    }, { priority: true });
   }
 
   private emptyContext(): AgentRunContext {
@@ -1191,7 +1457,7 @@ export class AgentOrchestrator extends EventEmitter {
       if (existing.documentId) this.deps.db.updateDocumentStatus(existing.documentId, 'rejected');
       this.finishTask(existing.taskId, 'completed', { finalReplySent: false });
       this.log('info', 'approval', 'You discarded a draft.');
-      await this.deps.onDataChanged?.();
+      await this.dataChanged();
       this.emit('approval_updated', updated);
       return updated!;
     }
@@ -1213,7 +1479,7 @@ export class AgentOrchestrator extends EventEmitter {
     const updated = this.deps.db.resolveApproval(approvalId, status, finalReply, options?.ownerNote);
     this.finishTask(existing.taskId, 'completed', { finalReplySent: sent, groupReply: finalReply });
     this.log('info', 'approval', sent ? 'You approved a reply — sent to the group.' : 'You approved without sending.');
-    await this.deps.onDataChanged?.();
+    await this.dataChanged();
     this.emit('approval_updated', updated);
     return updated!;
   }
@@ -1366,14 +1632,11 @@ export class AgentOrchestrator extends EventEmitter {
       body: instruction,
       timestampMs: Date.now(),
     });
-    const task = this.deps.db.createTask({ messageId: message.id, waMessageId: message.waMessageId, groupJid: group.jid, status: 'queued' });
     const ownerInstruction = isRespondToRecent
       ? `Read the latest conversation in "${group.subject}" and write the reply the group needs. Owner note: ${instruction}`
       : `Write a message for "${group.subject}" in a natural, human tone that says: ${instruction}`;
-
-    await this.queue.enqueue(`owner-cmd-${task.id}`, () =>
-      this.processTask(task.id, message, { group, ownerInstruction, forceApproval: true, ownerPreview: true })
-    );
+    const task = this.createJobTask(message, { kind: 'owner_cmd', messageIds: [message.id], ownerInstruction, forceApproval: true, ownerPreview: true });
+    await this.enqueueTask(task);
 
     const draft = this.deps.db.listApprovals('pending', 200).find((a) => a.taskId === task.id);
     if (draft) return { ok: true, action: 'group_preview', targetJid: group.jid, approvalId: draft.id, replyText: `Here's what I'll post in ${group.subject}:` };
@@ -1418,15 +1681,51 @@ export class AgentOrchestrator extends EventEmitter {
       body: `[Scheduled: ${job.name}] ${job.prompt}`,
       timestampMs: Date.now(),
     });
-    const task = this.deps.db.createTask({ messageId: message.id, waMessageId: message.waMessageId, groupJid: group.jid, status: 'queued' });
-    await this.queue.enqueue(`sched-task-${task.id}`, () =>
-      this.processTask(task.id, message, {
-        group,
-        ownerInstruction: job.prompt,
-        sendDirect: job.deliveryMode === 'direct_send',
-        forceApproval: job.deliveryMode === 'approval_first',
-      })
-    );
+    const task = this.createJobTask(message, {
+      kind: 'sched',
+      messageIds: [message.id],
+      ownerInstruction: job.prompt,
+      sendDirect: job.deliveryMode === 'direct_send',
+      forceApproval: job.deliveryMode === 'approval_first',
+    });
+    await this.enqueueTask(task);
     return `Ran "${job.name}" for ${group.subject}.`;
   }
+}
+
+/** Several messages answered in one run: the newest one, carrying all their text. */
+function bundleMessages(messages: GroupMessageRecord[]): GroupMessageRecord {
+  const last = messages[messages.length - 1];
+  if (messages.length === 1) return last;
+  const join = (pick: (m: GroupMessageRecord) => string | null) => messages.map(pick).filter(Boolean).join('\n');
+  return { ...last, body: join((m) => m.body) || last.body, transcript: join((m) => m.transcript) || last.transcript };
+}
+
+/** Tasks saved before jobs were recorded: a member's message can still be answered. */
+function legacyJob(db: BondDatabase, task: TaskRecord): TaskJob | null {
+  const message = db.getMessageById(task.messageId);
+  return message?.role === 'member' ? { kind: 'member', messageIds: [message.id] } : null;
+}
+
+/** A failed run is tried again (up to 3 runs; a timeout only once more) unless trying again can't help. */
+export function shouldRetry(errMsg: string, attempts: number): boolean {
+  if (/not logged in|\/login|invalid api key|authentication_error|oauth token|credit balance|ENOENT|is paused|no longer saved/i.test(errMsg)) return false;
+  if (/timed out/i.test(errMsg)) return attempts < 2;
+  return attempts < MAX_ATTEMPTS;
+}
+
+/** The Owner reads this in Needs me: known failures in plain words. */
+function plainError(errMsg: string): string {
+  if (/ENOENT/.test(errMsg)) return "Claude isn't installed on this computer (or Bond can't find it).";
+  if (/not logged in|\/login|oauth token|authentication_error/i.test(errMsg)) return 'Claude is signed out on this computer.';
+  if (/timed out/i.test(errMsg)) return `${errMsg} — the job took too long.`;
+  if (/connection closed|not connected|timed out sending/i.test(errMsg)) return `WhatsApp dropped while sending (${errMsg}).`;
+  return errMsg;
+}
+
+function agoText(ms: number): string {
+  const min = Math.round(ms / 60_000);
+  if (min < 90) return `${min} min ago`;
+  const h = Math.round(min / 60);
+  return h < 36 ? `${h} hours ago` : `${Math.round(h / 24)} days ago`;
 }

@@ -2,7 +2,7 @@ import React, { useCallback, useEffect, useMemo, useState } from 'react';
 import { CheckCircle2, Loader2 } from 'lucide-react';
 import { apiFetch } from '../api';
 import { PermissionCard } from '../PermissionCard';
-import type { ApprovalView, PermissionRequestView, StatusPayload, SyncedGroup } from '../types';
+import type { ApprovalView, MissedMessageView, PermissionRequestView, StatusPayload, SyncedGroup } from '../types';
 import { Button, Card, Dot, GroupChip, formatTime, timeAgo, toMs } from '../ui';
 import { parseReasons } from './ChatScreen';
 
@@ -18,17 +18,20 @@ interface Props {
 export const NeedsMeScreen: React.FC<Props> = ({ status, groups, refreshKey, onToast, onChanged, onOpenAgent }) => {
   const [approvals, setApprovals] = useState<ApprovalView[] | null>(null);
   const [permissions, setPermissions] = useState<PermissionRequestView[]>([]);
+  const [missed, setMissed] = useState<MissedMessageView[]>([]);
   const [loadError, setLoadError] = useState('');
   const groupMap = useMemo(() => new Map(groups.map((g) => [g.jid, g])), [groups]);
 
   const load = useCallback(async () => {
     try {
-      const [a, p] = await Promise.all([
+      const [a, p, m] = await Promise.all([
         apiFetch<{ approvals: ApprovalView[] }>('/api/approvals?status=pending'),
         apiFetch<{ requests: PermissionRequestView[] }>('/api/permission-requests'),
+        apiFetch<{ items: MissedMessageView[] }>('/api/missed'),
       ]);
       setApprovals(a.approvals.filter((x) => !x.isPreview));
       setPermissions(p.requests);
+      setMissed(m.items);
       setLoadError('');
     } catch (err) {
       setLoadError(err instanceof Error ? err.message : 'Could not load');
@@ -48,7 +51,7 @@ export const NeedsMeScreen: React.FC<Props> = ({ status, groups, refreshKey, onT
 
   const wa = status?.whatsapp.status;
   const needsLink = wa === 'qr_ready' || wa === 'logged_out';
-  const total = (approvals?.length ?? 0) + permissions.length + (needsLink ? 1 : 0);
+  const total = (approvals?.length ?? 0) + permissions.length + missed.length + (needsLink ? 1 : 0);
   const provider = status?.control.provider ?? 'claude';
   const cli = provider === 'codex' ? status?.preflight.codex : status?.preflight.claude;
 
@@ -59,7 +62,8 @@ export const NeedsMeScreen: React.FC<Props> = ({ status, groups, refreshKey, onT
           <div className="flex flex-col gap-1.5">
             <h1 className="m-0 text-[26px] font-bold tracking-tight">Needs me</h1>
             <p className="m-0 text-[15px] text-zinc-600">
-              Replies waiting for your OK and actions the agent wants permission for. Clear this list and you're done.
+              Replies waiting for your OK, actions the agent wants permission for, and messages it couldn't answer. Clear this list
+              and you're done.
             </p>
           </div>
 
@@ -110,6 +114,14 @@ export const NeedsMeScreen: React.FC<Props> = ({ status, groups, refreshKey, onT
             <Section title={`THE AGENT ASKS PERMISSION · ${permissions.length}`}>
               {permissions.map((p) => (
                 <PermissionCard key={p.id} request={p} onDone={(msg) => void after(msg)} />
+              ))}
+            </Section>
+          )}
+
+          {missed.length > 0 && (
+            <Section title={`MESSAGES I DIDN'T ANSWER · ${missed.length}`}>
+              {missed.map((m) => (
+                <MissedCard key={m.taskId} item={m} groupMap={groupMap} onDone={after} />
               ))}
             </Section>
           )}
@@ -209,6 +221,47 @@ const HealthRow: React.FC<{ tone: 'ok' | 'warn' | 'bad' | 'off'; label: string; 
     )}
   </div>
 );
+
+const MissedCard: React.FC<{
+  item: MissedMessageView;
+  groupMap: Map<string, SyncedGroup>;
+  onDone: (msg: string) => Promise<void>;
+}> = ({ item, groupMap, onDone }) => {
+  const [busy, setBusy] = useState(false);
+  const act = async (action: 'answer' | 'dismiss') => {
+    setBusy(true);
+    try {
+      await apiFetch(`/api/missed/${item.taskId}/${action}`, { method: 'POST' });
+      await onDone(action === 'answer' ? `Answering ${item.senderName} now` : 'Okay — left it');
+    } catch (err) {
+      await onDone(err instanceof Error ? err.message : 'Failed');
+    } finally {
+      setBusy(false);
+    }
+  };
+  return (
+    <article className="overflow-hidden rounded-2xl border border-stone-200 bg-white">
+      <div className="flex flex-col gap-2.5 px-4 py-4 sm:px-[18px]">
+        <div className="flex flex-wrap items-center gap-2 text-[13px]">
+          <GroupChip jid={item.groupJid} groups={groupMap} />
+          <b className="font-semibold">{item.senderName}</b>
+          {item.sentAtMs && <span className="text-zinc-500">· {formatTime(item.sentAtMs)}</span>}
+        </div>
+        <div className="whitespace-pre-line border-l-[3px] border-stone-200 pl-3 text-[15px] text-zinc-700">{item.text}</div>
+        {item.reason && <div className="text-[13px] text-orange-900">{item.reason}</div>}
+      </div>
+      <div className="flex flex-wrap items-center gap-2 border-t border-stone-100 bg-stone-50 px-4 py-3 sm:px-[18px]">
+        <Button variant="primary" className="h-10 px-[18px]" disabled={busy} onClick={() => void act('answer')}>
+          {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : null}
+          Answer now
+        </Button>
+        <Button className="h-10" disabled={busy} onClick={() => void act('dismiss')}>
+          Dismiss
+        </Button>
+      </div>
+    </article>
+  );
+};
 
 const ApprovalCard: React.FC<{
   approval: ApprovalView;

@@ -240,6 +240,30 @@ export interface TaskRecord {
   startedAt: string | null;
   finishedAt: string | null;
   createdAt: string;
+  /** The conversation it belongs to: tasks in one lane run one at a time, in order. */
+  lane: string | null;
+  /** How to run it again after a restart (null for tasks from before this was recorded). */
+  job: TaskJob | null;
+  /** Don't start before this time (rapid-fire messages are bundled until then). */
+  notBeforeMs: number | null;
+  attempts: number;
+  /** Bond couldn't answer it (kept failing, or it came in while Bond was offline too long). */
+  needsOwner: boolean;
+}
+
+export type TaskJobKind = 'member' | 'summon' | 'followup' | 'owner_cmd' | 'sched';
+
+export interface TaskJob {
+  kind: TaskJobKind;
+  /** The message(s) it answers, oldest first; bundled messages are answered together. */
+  messageIds: number[];
+  directlyAddressed?: boolean;
+  ownerInstruction?: string;
+  sendDirect?: boolean;
+  forceApproval?: boolean;
+  ownerPreview?: boolean;
+  /** Arrived while the agent was answering this earlier task in the same chat. */
+  afterTaskId?: number;
 }
 
 export interface ApprovalRecord {
