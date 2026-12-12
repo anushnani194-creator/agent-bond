@@ -22,6 +22,7 @@ export const GroupsPage: React.FC<Props> = ({ groups, deskJid, status, focusJid,
   const [show, setShow] = useState<Show>(() => (groups.some((g) => g.isActive) ? 'active' : 'all'));
   const [open, setOpen] = useState<string | null>(focusJid);
   const [syncing, setSyncing] = useState(false);
+  const [deskHelp, setDeskHelp] = useState<string | null>(null);
   const focusRef = useRef<HTMLLIElement>(null);
 
   useEffect(() => {
@@ -43,6 +44,12 @@ export const GroupsPage: React.FC<Props> = ({ groups, deskJid, status, focusJid,
   }, [groups, q, show, focusJid, deskJid]);
 
   async function setDesk(g: SyncedGroup | null) {
+    if (g && g.participantCount > 1) {
+      setDeskHelp(g.jid);
+      return;
+    }
+    if (g?.isActive && !window.confirm(`Use “${g.subject}” as your Bond Desk? Bond will stop treating it as a team group.`)) return;
+    setDeskHelp(null);
     try {
       await apiFetch('/api/whatsapp/desk', { method: 'POST', body: { jid: g?.jid ?? null } });
       onToast(g ? `“${g.subject}” is your Bond Desk — just type there, no # needed` : 'Bond Desk off — use # in your self-chat again');
@@ -87,8 +94,8 @@ export const GroupsPage: React.FC<Props> = ({ groups, deskJid, status, focusJid,
             </p>
             {!deskJid && (
               <p className="m-0 mt-1 text-[13px] text-zinc-500">
-                Tip: make a WhatsApp group with only you in it (e.g. “Bond Desk”), refresh, and tap <b>Use as Bond Desk</b> — then you
-                can talk to Bond there without typing #.
+                Tip: search for a group with only you in it and tap <b>Use as Bond Desk</b> — then you can talk to Bond there without
+                typing #.
               </p>
             )}
           </div>
@@ -197,11 +204,9 @@ export const GroupsPage: React.FC<Props> = ({ groups, deskJid, status, focusJid,
                         <ChevronDown className={`h-4 w-4 flex-none text-zinc-400 transition ${expanded ? 'rotate-180' : ''}`} aria-hidden="true" />
                       )}
                     </button>
-                    {!g.isActive && g.participantCount <= 1 && (
-                      <Button variant="ghost" onClick={() => void setDesk(g)}>
-                        Use as Bond Desk
-                      </Button>
-                    )}
+                    <Button variant="ghost" onClick={() => void setDesk(g)}>
+                      Use as Bond Desk
+                    </Button>
                     <Switch
                       label={`Agent in ${g.subject}`}
                       checked={g.isActive}
@@ -211,6 +216,19 @@ export const GroupsPage: React.FC<Props> = ({ groups, deskJid, status, focusJid,
                       }}
                     />
                   </div>
+                  {deskHelp === g.jid && (
+                    <div role="alert" className="flex items-start gap-3 border-t border-amber-100 bg-amber-50 px-4 py-3 text-[13px] text-amber-900 sm:pl-[68px]">
+                      <p className="m-0 flex-1">
+                        “{g.subject}” has {g.participantCount} members, and they would all see Bond’s private replies to you (invoices,
+                        emails, the allow / decline buttons). To use it as your Bond Desk, remove the other members on your phone (Group info
+                        → tap a member → Remove), click <b>Refresh from WhatsApp</b>, then tap <b>Use as Bond Desk</b> again. Or make a new
+                        one from the Agent page with <b>Create “Bond Desk” for me</b>.
+                      </p>
+                      <Button variant="ghost" onClick={() => setDeskHelp(null)}>
+                        OK
+                      </Button>
+                    </div>
+                  )}
                   {g.isActive && expanded && <GroupDetails group={g} onUpdate={update} onOpenChat={onOpenChat} />}
                 </li>
               );
