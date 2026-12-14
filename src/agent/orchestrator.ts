@@ -383,9 +383,9 @@ export class AgentOrchestrator extends EventEmitter {
     const openJob = this.openTasks.has(burstKey) ? this.deps.db.getTaskById(this.openTasks.get(burstKey)!.taskId)?.job ?? null : null;
     const mentionsOwner = Boolean(msg.isMentioned || msg.isReplyToOwner);
     const autoReply = this.runtimeState.canAutoReplyInGroup(saved.groupJid);
-    const lookup = !autoReply && this.runtimeState.canLookupInGroup(saved.groupJid) && (isMemberLookup(saved.transcript || saved.body) || Boolean(openJob?.lookup));
+    const lookup = this.runtimeState.canLookupInGroup(saved.groupJid) && (isMemberLookup(saved.transcript || saved.body) || Boolean(openJob?.lookup));
 
-    if (autoReply) {
+    if (autoReply && !lookup) {
       // "ok", "thanks", stickers… never cost an agent run unless the agent or the Owner was addressed.
       const detected = detectMentionOrReply({ body: saved.body, mentionedJids: msg.mentionedJids, quotedParticipantJid: msg.quotedParticipantJid, ownJids: [], aliases: ['bond', 'agentbond', ...(group ? [group.handle] : [])] });
       const addressed = mentionsOwner || detected.isMentioned;
@@ -1690,9 +1690,9 @@ function legacyJob(db: BondDatabase, task: TaskRecord): TaskJob | null {
 /** Every `#bond` answer starts with this, so the group knows it's the assistant, not the Owner. */
 export const LOOKUP_LABEL = '🤖 Bond:';
 
-/** `#bond …` anywhere in a message (not `#bonding`). */
+/** `#bond …` or `# bond …` anywhere in a message (not `#bonding`). */
 export function isMemberLookup(text: string): boolean {
-  return /(^|[\s(])#bond(?![\w-])/i.test(text ?? '');
+  return /(^|[\s(])#\s?bond(?![\w-])/i.test(text ?? '');
 }
 
 /**
@@ -1702,7 +1702,7 @@ export function isMemberLookup(text: string): boolean {
 export function ownerSummon(text: string, prefix = '!bond'): string | null {
   const t = (text ?? '').trim();
   const esc = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const tag = new RegExp(`^(?:${esc}|#bond)(?![\\w-])|^!`, 'i').exec(t);
+  const tag = new RegExp(`^(?:${esc}|#\\s?bond)(?![\\w-])|^!`, 'i').exec(t);
   if (!tag) return null;
   const rest = t.slice(tag[0].length).replace(/^[\s:,]+/, '').replace(/\s+/g, ' ').trim();
   return rest || 'hi';

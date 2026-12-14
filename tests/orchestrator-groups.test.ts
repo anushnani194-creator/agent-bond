@@ -408,6 +408,12 @@ describe('Never post for a member without the Owner', () => {
     expect(env.sentGroup.at(-1)).toEqual({ jid: 'g-fin@g.us', text: '🤖 Bond: Handled: #bond what does Acme owe?' });
     expect(env.getBrainCalls().at(-1)).toMatchObject({ lookup: true, trust: 'group' });
 
+    // An auto-reply group can also be internal: "# bond …" there is a labelled read-only look-up.
+    env.runtimeState.setLookupGroupJids(['g-fin@g.us', 'g-ops@g.us']);
+    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('l4', 'g-ops@g.us', '# bond hi', { isMentioned: false, senderJid: '9l4@s.whatsapp.net' }));
+    expect(env.sentGroup.at(-1)).toEqual({ jid: 'g-ops@g.us', text: '🤖 Bond: Handled: # bond hi' });
+    expect(env.getBrainCalls().at(-1)).toMatchObject({ lookup: true });
+
     // #bond in a group that is not internal: nothing.
     const calls = env.getBrainCalls().length;
     await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('l3', 'g-sales@g.us', '#bond what does Acme owe?', { isMentioned: false, senderJid: '9l3@s.whatsapp.net' }));
