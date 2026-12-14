@@ -1430,6 +1430,12 @@ export class BondDatabase {
     return rows.map((r) => this.mapSyncedContact(r));
   }
 
+  /** Everyone known to be in a group (a person can appear twice: by phone number and by private id). */
+  public listGroupMembers(groupJid: string): SyncedContactRecord[] {
+    const rows = this.stmt('SELECT * FROM synced_contacts WHERE group_jids_json LIKE ?').all(`%"${groupJid}"%`) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapSyncedContact(r));
+  }
+
   public countSyncedContacts(): number {
     const row = this.stmt('SELECT COUNT(*) AS n FROM synced_contacts').get() as { n: number };
     return Number(row.n);

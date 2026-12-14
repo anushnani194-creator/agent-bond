@@ -1562,7 +1562,9 @@ export class AgentOrchestrator extends EventEmitter {
         return { ok: true, action: 'permission_needed', permissionRequestId: req.id, replyText: this.permissionAskText(req) };
       }
       const files = this.agentFiles(output);
-      return { ok: true, action: 'answer', replyText: (output.group_reply || output.internal_notes || 'Done.').trim(), files };
+      const answer = (output.group_reply || output.internal_notes || 'Done.').trim();
+      if (output.group_messages?.length) return this.postGroupMessages(output.group_messages, question, answer, files);
+      return { ok: true, action: 'answer', replyText: answer, files };
     } catch (err) {
       if (isRateLimitError(err)) {
         const at = new Date(limitResetAt(err)).toLocaleTimeString([], { hour: 'numeric', minute: '2-digit' });
@@ -1570,6 +1572,112 @@ export class AgentOrchestrator extends EventEmitter {
       }
       return { ok: false, action: 'error', replyText: `I couldn't answer that: ${err instanceof Error ? err.message : String(err)}` };
     }
+  }
+
+  /**
+   * The Owner asked, in plain words, for something to be posted in a group ("tell team finance the
+   * rent is paid"). Each message becomes a draft held for their one-tap OK, like `@group …` —
+   * unless the Owner explicitly said to send it directly (their own words must say so, not just the agent).
+   */
+  private async postGroupMessages(
+    items: Array<{ group: string; message: string; send_now?: boolean }>,
+    question: string,
+    answer: string,
+    files: string[]
+  ): Promise<OwnerCommandResult> {
+    const active = this.deps.db.listSyncedGroups(true);
+    const ownerSaidDirect = ownerAskedToSendDirectly(question);
+    const drafts: Array<{ approvalId: number; group: SyncedGroupRecord }> = [];
+    const sentTo: SyncedGroupRecord[] = [];
+    const problems: string[] = [];
+    for (const item of items) {
+      const text = item.message.trim();
+      if (!text) continue;
+      const group = this.findGroupForOwner(item.group, active);
+      if (!group) {
+        problems.push(`I couldn't find an active group called "${item.group}".`);
+        continue;
+      }
+      if (group === 'ambiguous') {
+        problems.push(`More than one group matches "${item.group}" — tell me the exact name.`);
+        continue;
+      }
+      const reply = this.formatGroupReply(text, group) ?? text;
+
+      if (item.send_now && ownerSaidDirect) {
+        if (this.runtimeState.isMasterPaused()) {
+          problems.push(`I'm paused, so I didn't post in ${group.subject}.`);
+          continue;
+        }
+        try {
+          await this.responder.sendGroupReply({ groupJid: group.jid, text: reply, sendTypingIndicator: this.deps.config.sendTypingIndicator });
+          await this.sendFilesToGroup(group.jid, files);
+          this.log('info', 'owner_cmd', `You asked me to post directly — sent to ${group.subject}.`, { groupJid: group.jid });
+          sentTo.push(group);
+        } catch (err) {
+          problems.push(`I couldn't post in ${group.subject}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+        continue;
+      }
+
+      const message = this.deps.db.insertMessage({
+        waMessageId: `owner-cmd-${Date.now()}-${drafts.length}`,
+        groupJid: group.jid,
+        senderJid: this.deps.transport.getOwnJid() ?? 'owner@s.whatsapp.net',
+        senderName: 'Owner',
+        role: 'owner',
+        mediaType: 'text',
+        body: text,
+        timestampMs: Date.now(),
+      });
+      const task = this.createJobTask(message, { kind: 'owner_cmd', messageIds: [message.id], ownerInstruction: text, forceApproval: true, ownerPreview: true });
+      const approval = this.deps.db.createApproval({
+        taskId: task.id,
+        messageId: message.id,
+        documentId: null,
+        groupJid: group.jid,
+        waMessageId: message.waMessageId,
+        senderName: 'Owner',
+        // The first draft shows with the answer; others wait in Needs me like any draft.
+        reasons: drafts.length === 0 ? [OWNER_PREVIEW_REASON] : ['You asked me to post this'],
+        draftReply: reply,
+        plannedActions: [],
+        extractedDoc: null,
+      });
+      if (files.length) this.deps.db.setSetting(`approval_files:${approval.id}`, JSON.stringify(files));
+      this.deps.db.updateTask(task.id, { status: 'awaiting_approval', groupReply: reply });
+      this.log('info', 'owner_cmd', `Drafted a message for ${group.subject} — waiting for your OK.`, { groupJid: group.jid });
+      drafts.push({ approvalId: approval.id, group });
+    }
+    const sentLine = sentTo.length ? `Sent to ${sentTo.map((g) => g.subject).join(', ')}.` : null;
+    if (drafts.length === 0) {
+      return sentTo.length
+        ? { ok: true, action: 'group_exact_sent', targetJid: sentTo[0].jid, replyText: [sentLine, ...problems].filter(Boolean).join('\n') }
+        : { ok: false, action: 'not_found', replyText: [answer, ...problems].filter(Boolean).join('\n') };
+    }
+    this.emit('preview_created', this.deps.db.getApprovalById(drafts[0].approvalId));
+    for (const d of drafts.slice(1)) this.emit('approval_created', this.deps.db.getApprovalById(d.approvalId));
+    void this.dataChanged();
+    const first = drafts[0];
+    return {
+      ok: true,
+      action: 'group_preview',
+      targetJid: first.group.jid,
+      approvalId: first.approvalId,
+      replyText: [sentLine, `Here's what I'll post in ${first.group.subject}:`, ...problems].filter(Boolean).join('\n'),
+    };
+  }
+
+  /** A group the agent named (handle or name) → the active group, or 'ambiguous' / null. */
+  private findGroupForOwner(name: string, active: SyncedGroupRecord[]): SyncedGroupRecord | 'ambiguous' | null {
+    const q = name.trim().replace(/^@/, '').toLowerCase();
+    if (!q) return null;
+    const exact = active.filter((g) => g.handle.toLowerCase() === q || g.subject.trim().toLowerCase() === q);
+    if (exact.length === 1) return exact[0];
+    if (exact.length > 1) return 'ambiguous';
+    const resolved = resolveOwnerAtCommand(`@${q}`, active);
+    if (resolved?.kind === 'group') return resolved.group;
+    return resolved?.kind === 'ambiguous' ? 'ambiguous' : null;
   }
 
   private async executeAtCommand(rawText: string): Promise<OwnerCommandResult> {
@@ -1689,6 +1797,22 @@ function legacyJob(db: BondDatabase, task: TaskRecord): TaskJob | null {
 /** A failed run is tried again (up to 3 runs; a timeout only once more) unless trying again can't help. */
 /** Every `#bond` answer starts with this, so the group knows it's the assistant, not the Owner. */
 export const LOOKUP_LABEL = '🤖 Bond:';
+
+/**
+ * The Owner's own words explicitly say to skip the draft ("send it directly", "post without asking",
+ * "no need to confirm", "don't show me"). Anything less gets a draft first.
+ */
+export function ownerAskedToSendDirectly(text: string): boolean {
+  const t = (text ?? '').toLowerCase();
+  return (
+    /\b(send|post|share|drop|put|message|forward)\b(\s+(it|this|that|them|the message|these|in|to|there|the group|\S+\s+group))?\s+(directly|straight away|right away|immediately)\b/.test(t) ||
+    /\bdirectly\s+(send|post|share)\b/.test(t) ||
+    /\bwithout\s+(asking|approval|approving|confirm(ing|ation)?|checking|showing|a draft|draft|review(ing)?)\b/.test(t) ||
+    /\bno\s+need\s+to\s+(ask|confirm|check|show|approve|review)\b/.test(t) ||
+    /\b(don'?t|do not|dont)\s+(ask|confirm|check with|show)\s+me\b/.test(t) ||
+    /\bskip\s+(the\s+)?(draft|approval|preview|confirmation)\b/.test(t)
+  );
+}
 
 /** `#bond …` or `# bond …` anywhere in a message (not `#bonding`). */
 export function isMemberLookup(text: string): boolean {

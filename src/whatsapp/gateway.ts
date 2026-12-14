@@ -203,7 +203,8 @@ export interface WhatsAppTransport {
   sendTextMessage(
     jid: string,
     text: string,
-    options?: { quotedWaMessageId?: string }
+    /** `mentions`: people tagged in `text` as `@<number>` (phone or private id; converted to what the group uses). */
+    options?: { quotedWaMessageId?: string; mentions?: string[] }
   ): Promise<string | null>;
   // multi-group allowlist and directory sync
   getActiveGroupJids?(): string[];
@@ -1102,10 +1103,43 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     }
   }
 
+  /**
+   * Tags must use the id form the group uses: newer groups name people by private id (`…@lid`),
+   * older ones by phone number. Each tag (and its `@<number>` in the text) is switched to match.
+   */
+  private async mentionsForChat(chatJid: string, text: string, jids: string[]): Promise<{ text: string; mentions: string[] }> {
+    const sock = this.sock;
+    if (!sock || !chatJid.endsWith('@g.us')) return { text, mentions: jids };
+    let mode: string | undefined;
+    try {
+      mode = (await sock.groupMetadata(chatJid)).addressingMode as string | undefined;
+    } catch {
+      return { text, mentions: jids };
+    }
+    const store = (sock as unknown as { signalRepository?: { lidMapping?: { getLIDForPN(pn: string): Promise<string | null>; getPNForLID(lid: string): Promise<string | null> } } })
+      .signalRepository?.lidMapping;
+    let out = text;
+    const mentions: string[] = [];
+    for (const jid of jids) {
+      let target = jid;
+      try {
+        if (mode === 'lid' && !jid.endsWith('@lid')) target = normalizeJid((await store?.getLIDForPN(jid)) ?? jid);
+        else if (mode !== 'lid' && jid.endsWith('@lid')) target = normalizeJid((await store?.getPNForLID(jid)) ?? jid);
+      } catch {
+        target = jid;
+      }
+      const from = jid.split('@')[0];
+      const to = target.split('@')[0];
+      if (from !== to) out = out.split(`@${from}`).join(`@${to}`);
+      mentions.push(target);
+    }
+    return { text: out, mentions };
+  }
+
   public async sendTextMessage(
     jid: string,
     text: string,
-    options?: { quotedWaMessageId?: string }
+    options?: { quotedWaMessageId?: string; mentions?: string[] }
   ): Promise<string | null> {
     if (!this.sock || this.status !== 'connected') {
       throw new Error('WhatsApp is not connected.');
@@ -1114,7 +1148,10 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       ? this.rawMessageCache.get(options.quotedWaMessageId)
       : undefined;
 
-    const sent = await this.sock.sendMessage(jid, { text }, quoted ? { quoted } : undefined);
+    let body = text;
+    let mentions: string[] | undefined;
+    if (options?.mentions?.length) ({ text: body, mentions } = await this.mentionsForChat(jid, text, options.mentions));
+    const sent = await this.sock.sendMessage(jid, mentions?.length ? { text: body, mentions } : { text: body }, quoted ? { quoted } : undefined);
     const id = sent?.key?.id ?? null;
     if (id) this.markSentMessageId(id);
     // Edits and swipe-replies to this message must go to the chat it was sent in.

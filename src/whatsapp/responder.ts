@@ -1,5 +1,6 @@
 import type { BondDatabase } from '../storage/db.js';
 import type { WhatsAppTransport } from './gateway.js';
+import { resolveMentions } from './mentions.js';
 
 export interface HumanReplyOptions {
   groupJid: string;
@@ -23,8 +24,12 @@ export class HumanResponder {
       await this.transport.sendTyping(opts.groupJid, opts.typingMs ?? 900);
     }
 
-    const sentId = await this.transport.sendTextMessage(opts.groupJid, cleanText, {
+    // "@Meena" → a real WhatsApp tag when Meena is in this group.
+    const own = [this.transport.getOwnJid()].filter((j): j is string => !!j);
+    const tagged = resolveMentions(cleanText, this.db.listGroupMembers(opts.groupJid), own);
+    const sentId = await this.transport.sendTextMessage(opts.groupJid, tagged.text, {
       quotedWaMessageId: opts.quotedWaMessageId,
+      ...(tagged.mentions.length ? { mentions: tagged.mentions } : {}),
     });
 
     const waId = sentId ?? `agent-${Date.now()}-${Math.random().toString(36).slice(2, 8)}`;

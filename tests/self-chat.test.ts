@@ -138,11 +138,11 @@ function setup(opts: { graceMs?: number; enabled?: boolean; batchWindowMs?: numb
 }
 
 describe('defaults', () => {
-  it('waits 1 minute before asking on WhatsApp and bundles 6 s of rapid messages when nothing is saved', () => {
+  it('asks on WhatsApp right away and bundles 6 s of rapid messages when nothing is saved', () => {
     const rt = new RuntimeControlPlane(new BondDatabase(':memory:'));
-    expect([rt.isWhatsAppAskEnabled(), rt.getWhatsAppAskGraceMs(), rt.getDebounceMs()]).toEqual([true, 60_000, 6000]);
-    rt.setWhatsAppAskGraceMs(0);
-    expect(rt.getWhatsAppAskGraceMs()).toBe(0);
+    expect([rt.isWhatsAppAskEnabled(), rt.getWhatsAppAskGraceMs(), rt.getDebounceMs()]).toEqual([true, 0, 6000]);
+    rt.setWhatsAppAskGraceMs(60_000);
+    expect(rt.getWhatsAppAskGraceMs()).toBe(60_000);
   });
 });
 
@@ -180,6 +180,28 @@ describe('asking the Owner on WhatsApp', () => {
     expect(self.at(-1)?.text).toBe(`🤖 #${notice.id} ✓ Sent to Finance Ops`);
     await desk.handleIncoming(mine(`${notice.id} ok`));
     expect(self.at(-1)?.text).toMatch(/already handled/);
+  });
+
+  it('✏️ Edit: shows the draft to copy, then posts my next message instead (or keeps it on "cancel")', async () => {
+    const { db, desk, group, self, mine, askForApproval } = setup();
+    await askForApproval();
+    await settle();
+    const [notice] = db.listOpenSelfChatNotices();
+    await desk.handleIncoming(mine('edit', self[0].id)); // same as tapping ✏️ Edit in the poll
+    expect(self.at(-2)?.text).toMatch(new RegExp(`Send me the new text for #${notice.id}.*Finance Ops`));
+    expect(self.at(-1)?.text).toBe('Paying ₹80,000 to Acme today.'); // the draft alone, easy to copy
+    expect(group).toHaveLength(0);
+
+    await desk.handleIncoming(mine('Paying Acme ₹80,000 on Monday.'));
+    expect(group.at(-1)).toBe('Paying Acme ₹80,000 on Monday.');
+    expect(db.getApprovalById(notice.refId)?.status).toBe('approved_sent');
+
+    await askForApproval();
+    await settle();
+    await desk.handleIncoming(mine('edit', self.at(-1)!.id));
+    await desk.handleIncoming(mine('cancel'));
+    expect(self.at(-1)?.text).toMatch(/unchanged and still waiting/);
+    expect(db.listApprovals('pending')).toHaveLength(1);
   });
 
   it('understands swipe-replies: "no" skips, "edit …" sends my own text', async () => {

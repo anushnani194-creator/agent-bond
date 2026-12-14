@@ -7,7 +7,7 @@ import { buildAgentPrompt, toStrictSchema, AGENT_OUTPUT_SCHEMA, type AgentBrain,
 import { ClaudeCodeRunner, parseClaudeCliJson } from '../src/agent/claudeRunner.js';
 import { CodexRunner, threadIdFrom } from '../src/agent/codexRunner.js';
 import { parseMcpList } from '../src/agent/connectors.js';
-import { AgentOrchestrator } from '../src/agent/orchestrator.js';
+import { AgentOrchestrator, ownerAskedToSendDirectly } from '../src/agent/orchestrator.js';
 import { triageGroupMessage } from '../src/agent/triage.js';
 import { ensureWorkspaceInitialized, loadConfig } from '../src/config.js';
 import { ProviderBrain } from '../src/control/providerAdapter.js';
@@ -335,6 +335,46 @@ describe("the Owner's web chat", () => {
 
     db.upsertSyncedGroup({ jid: '1203@g.us', subject: 'Family', participantCount: 5 });
     expect((await orch.handleOwnerCommand('@family hello')).action).toBe('inactive_group');
+  });
+
+  it('drafts a group message from plain words (no @) for a one-tap OK', async () => {
+    const { db, orch, sent, outputs } = setup();
+    outputs.push(reply('Ready for Finance Ops.', { group_messages: [{ group: 'finance', message: 'Rent for December is paid ✅' }] }));
+    const res = await orch.handleOwnerCommand('tell the finance ops group that rent is paid');
+    expect(res).toMatchObject({ ok: true, action: 'group_preview', targetJid: GROUP });
+    expect(sent).toHaveLength(0); // never posted before the Owner says ok
+    expect(db.getApprovalById(res.approvalId!)?.draftReply).toBe('Rent for December is paid ✅');
+    await orch.resolveApproval(res.approvalId!, 'approve_send');
+    expect(sent[0]).toMatchObject({ jid: GROUP, text: 'Rent for December is paid ✅' });
+
+    // A group it can't find: nothing is drafted and the Owner is told.
+    outputs.push(reply('Sure.', { group_messages: [{ group: 'nonexistent', message: 'hi' }] }));
+    const missing = await orch.handleOwnerCommand('message the nonexistent group hi');
+    expect(missing.ok).toBe(false);
+    expect(missing.replyText).toMatch(/couldn't find an active group called "nonexistent"/);
+    expect(db.listApprovals('pending')).toHaveLength(0);
+  });
+
+  it('posts straight away only when the Owner explicitly says so', async () => {
+    const { db, orch, sent, outputs } = setup();
+    // The agent wants to send now, but the Owner never said so: still a draft.
+    outputs.push(reply('Ready.', { group_messages: [{ group: 'finance', message: 'Pay the vendor directly please', send_now: true }] }));
+    const held = await orch.handleOwnerCommand('tell finance to pay the vendor directly');
+    expect(held.action).toBe('group_preview');
+    expect(sent).toHaveLength(0);
+
+    outputs.push(reply('Sent.', { group_messages: [{ group: 'finance', message: 'Office is closed tomorrow', send_now: true }] }));
+    const direct = await orch.handleOwnerCommand('send it directly to finance: office is closed tomorrow');
+    expect(direct).toMatchObject({ ok: true, action: 'group_exact_sent', replyText: 'Sent to Finance Ops.' });
+    expect(sent[0]).toMatchObject({ jid: GROUP, text: 'Office is closed tomorrow' });
+    expect(db.listApprovals('pending')).toHaveLength(1); // only the first, held one
+  });
+
+  it('recognises explicit "send directly" wording, not the word inside the message', () => {
+    for (const t of ['send it directly to finance', 'post in team finance without asking me', 'message them right away, no need to confirm', "don't show me, just post it", 'skip the draft and tell them'])
+      expect(ownerAskedToSendDirectly(t)).toBe(true);
+    for (const t of ['tell finance to pay the vendor directly', 'ask them to pay immediately', 'message team finance that rent is paid', 'just send them the invoice'])
+      expect(ownerAskedToSendDirectly(t)).toBe(false);
   });
 });
 

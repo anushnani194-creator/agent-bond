@@ -121,9 +121,9 @@ export class RuntimeControlPlane {
     this.db.setSetting('wa_ask_enabled', enabled ? 'true' : 'false');
   }
 
-  /** How long to wait before pinging WhatsApp — handled in the web app meanwhile means no ping at all. */
+  /** How long to wait before pinging WhatsApp (default: right away). Handled in the web app meanwhile means no ping. */
   public getWhatsAppAskGraceMs(): number {
-    return this.numberSetting('wa_ask_grace_ms', 60_000);
+    return this.numberSetting('wa_ask_grace_ms', 0);
   }
 
   public setWhatsAppAskGraceMs(ms: number): void {

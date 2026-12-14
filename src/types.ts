@@ -119,6 +119,8 @@ export const AgentOutputSchema = z.object({
   /** Things the agent wants to check on later. */
   follow_ups: z.array(z.object({ at: z.string(), about: z.string(), group: z.string().nullable().optional() })).optional(),
   cancel_follow_ups: z.array(z.number()).optional(),
+  /** Owner chat only: messages the Owner asked to post in a group (drafted for one-tap OK). */
+  group_messages: z.array(z.object({ group: z.string(), message: z.string(), send_now: z.boolean().optional() })).optional(),
 });
 
 export type AgentOutput = z.infer<typeof AgentOutputSchema>;

@@ -61,6 +61,7 @@ const POLL = {
   always: '♾️ Always allow',
   no: '❌ No',
   send: '✅ Send it',
+  edit: '✏️ Edit',
   skip: '❌ Don’t send',
   testYes: '👍 Yes, I can tap it',
   testNo: '👎 No',
@@ -73,6 +74,7 @@ const POLL_WORDS: Record<string, string> = {
   [POLL.always]: 'always',
   [POLL.no]: 'no',
   [POLL.send]: 'ok',
+  [POLL.edit]: 'edit',
   [POLL.skip]: 'no',
 };
 /** Quick controls run straight away (never merged with a question). */
@@ -231,7 +233,7 @@ export class SelfChatDesk {
     let options: string[];
     let title: string;
     if (notice.kind === 'approval') {
-      options = [POLL.send, POLL.skip];
+      options = [POLL.send, POLL.edit, POLL.skip];
       title = `#${notice.id} · Send this reply?`;
     } else {
       const req = this.deps.db.getPermissionRequest(notice.refId);
@@ -363,6 +365,16 @@ export class SelfChatDesk {
     const text = msg.body.trim().replace(/^(?:@bond\b|#(?!\d))[\s:,]*/i, '').trim();
     if (!text && !msg.attachment) return;
     this.lastWhatsAppActivityMs = Date.now();
+
+    // After tapping ✏️ Edit: the next message is the new text for that draft.
+    const editing = this.takeAwaitedEdit();
+    if (editing && text && !msg.quotedWaMessageId) {
+      if (/^(cancel|never ?mind|leave it|keep it)[.!]*$/i.test(text)) {
+        await this.reply(msg, `OK — #${editing.id} is unchanged and still waiting. Reply *ok* to send it as it is.`);
+        return;
+      }
+      return this.act(editing, `edit ${text}`, msg);
+    }
 
     if (!msg.quotedWaMessageId && (SHORT_ANSWER.test(text) || /^edit\b/i.test(text))) {
       const open = this.recentOpenNotices(2 * 60 * 60_000);
@@ -645,6 +657,10 @@ export class SelfChatDesk {
     const o = this.deps.orchestrator;
     try {
       if (notice.kind === 'approval') {
+        if (/^edit[.!:]*$/i.test(words)) {
+          await this.askForEdit(notice, msg);
+          return;
+        }
         const edit = /^edit\b[\s:]*([\s\S]+)$/i.exec(words);
         if (!edit && !APPROVE_WORDS.test(words) && !REJECT_WORDS.test(words)) {
           await this.reply(msg, `For #${notice.id} reply *ok* to send, *no* to skip, or *edit* followed by your own text.`);
@@ -685,6 +701,40 @@ export class SelfChatDesk {
       await this.reply(msg, `Couldn't do that: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
       this.answeringFromWhatsApp.delete(k);
+    }
+  }
+
+  // ------------------------------------------------------------------ ✏️ Edit a draft
+
+  private static readonly EDIT_SETTING = 'self_chat_awaiting_edit';
+  private static readonly EDIT_WINDOW_MS = 30 * 60_000;
+
+  /** ✏️ Edit: show the draft on its own (easy to copy) and take the next message as the new text. */
+  private async askForEdit(notice: SelfChatNoticeRecord, msg: IncomingNormalizedMessage): Promise<void> {
+    const a = this.deps.db.getApprovalById(notice.refId);
+    if (!a) return;
+    const group = this.deps.db.getSyncedGroup(a.groupJid)?.subject ?? 'the group';
+    this.deps.db.setSetting(SelfChatDesk.EDIT_SETTING, JSON.stringify({ noticeId: notice.id, atMs: Date.now() }));
+    await this.reply(msg, `✏️ Send me the new text for #${notice.id} and I'll post it in *${group}*. Here's the draft to copy and change — or send *cancel* to keep it.`);
+    try {
+      await this.send(a.draftReply);
+    } catch {
+      /* the prompt above already went out */
+    }
+  }
+
+  /** The draft waiting for its new text (cleared once read), if it is recent and still waiting. */
+  private takeAwaitedEdit(): SelfChatNoticeRecord | null {
+    const raw = this.deps.db.getSetting(SelfChatDesk.EDIT_SETTING);
+    if (!raw) return null;
+    this.deps.db.setSetting(SelfChatDesk.EDIT_SETTING, '');
+    try {
+      const v = JSON.parse(raw) as { noticeId: number; atMs: number };
+      if (Date.now() - v.atMs > SelfChatDesk.EDIT_WINDOW_MS) return null;
+      const notice = this.deps.db.getSelfChatNotice(v.noticeId);
+      return notice && this.isPending(notice.kind, notice.refId) ? notice : null;
+    } catch {
+      return null;
     }
   }
 
@@ -749,7 +799,7 @@ export class SelfChatDesk {
         isDraftForOwner ? `Draft for the group:` : `My reply:`,
         clip(a.draftReply, 1200),
         reasons.length ? `_Why I'm asking: ${reasons.join(' · ')}_` : null,
-        `↩️ Tap in the poll below, react 👍 / 👎, or reply *ok* · *no* · *edit* + your text`,
+        `↩️ Tap *Send it*, *Edit* or *Don’t send* below — or reply *ok* · *no* · *edit* + your text`,
       ]
         .filter(Boolean)
         .join('\n');

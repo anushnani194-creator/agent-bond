@@ -138,6 +138,23 @@ export const AGENT_OUTPUT_SCHEMA = {
       items: { type: 'integer' },
       description: 'Ids of your open follow-ups that are done or no longer needed. Empty if none.',
     },
+    group_messages: {
+      type: 'array',
+      description:
+        'Private chat with the Owner only: messages the Owner asked you to post in one of their WhatsApp groups. `group` is the group handle (after @ in the list of groups), `message` is the exact text to post. Empty if none.',
+      items: {
+        type: 'object',
+        properties: {
+          group: { type: 'string', description: 'Group handle, e.g. team-finance' },
+          message: { type: 'string', description: 'The text to post, written as the Owner would' },
+          send_now: {
+            type: 'boolean',
+            description: 'true ONLY if the Owner explicitly said to send it directly / without showing them first. Otherwise false (they see a draft).',
+          },
+        },
+        required: ['group', 'message'],
+      },
+    },
   },
   required: ['should_reply', 'internal_notes', 'requires_approval', 'confidence', 'warnings'],
 };
@@ -383,6 +400,15 @@ function buildOwnerChatPrompt(ctx: AgentRunContext): string {
     '',
     '=== OWNER MESSAGE ===',
     oc.question,
+    '',
+    'If the Owner asks you to message, tell, ask, remind, post or reply in one of the groups above (with or without an @),',
+    'put it in group_messages: the group\'s handle and the exact text to post, in the Owner\'s own voice and the group\'s language',
+    '(no "Bond:" label, no mention of being an assistant). It is shown to the Owner for a one-tap OK before it is sent — so never',
+    'say you cannot message groups. If you can\'t tell which group they mean, ask instead of guessing. Then in group_reply just say',
+    'briefly which group it is for. Only use group_messages when the Owner asked for something to go to a group.',
+    'To tag someone in the group, write @ and their name as it shows in WhatsApp (e.g. "@Meena Sharma" or "@Meena") — it becomes a real tag.',
+    'Set send_now: true only when the Owner explicitly says to send it directly (e.g. "send directly", "post it without asking",',
+    '"no need to confirm"); otherwise send_now: false and they get a draft to OK first.',
     '',
     'Reply to the Owner in group_reply (should_reply: true) like a capable teammate would: direct, warm, and short',
     'unless they asked for detail. Plain text, no JSON. Get things done rather than asking — use what you already know,',

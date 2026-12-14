@@ -21,7 +21,9 @@ const GMAIL_READ = 'mcp__claude_ai_Gmail_1bbd615a__search_threads';
 
 const tmp: string[] = [];
 const dbs: BondDatabase[] = [];
+const desks: SelfChatDesk[] = [];
 afterEach(() => {
+  for (const d of desks.splice(0)) d.stop();
   for (const d of dbs.splice(0)) d.close();
   for (const d of tmp.splice(0)) fs.rmSync(d, { recursive: true, force: true });
 });
@@ -90,6 +92,7 @@ function setup(opts: { mergeWindowMs?: number } = {}) {
   };
   const orch = new AgentOrchestrator({ config, db, transport, brain, runtimeState: runtime, getTranscriberOptions: () => ({ ffmpegBin: null, whisperBin: null }) });
   const desk = new SelfChatDesk({ db, transport, orchestrator: orch, runtime, batchWindowMs: 0, onItAfterMs: 60_000, mergeWindowMs: opts.mergeWindowMs ?? 0 });
+  desks.push(desk);
   desk.start();
   return { db, orch, desk, outputs, calls, self, polls, choose: (c: string[]) => (chosen = c) };
 }
