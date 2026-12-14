@@ -1702,7 +1702,8 @@ export function ownerSummon(text: string, prefix = '!bond'): string | null {
   const t = (text ?? '').trim();
   if (!re.test(t)) return null;
   const rest = t.replace(re, '$1').replace(/\s+/g, ' ').trim();
-  return rest || null;
+  // A bare "!bond" is a hello: greet briefly and ask what's needed.
+  return rest || 'hi';
 }
 
 export function shouldRetry(errMsg: string, attempts: number): boolean {

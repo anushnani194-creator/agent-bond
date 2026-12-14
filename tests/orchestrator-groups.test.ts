@@ -419,6 +419,11 @@ describe('Never post for a member without the Owner', () => {
       msg('o1', 'g-sales@g.us', 'can you check the Acme invoice !bond', { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })
     );
     expect(env.sentGroup.at(-1)).toEqual({ jid: 'g-sales@g.us', text: 'Handled: can you check the Acme invoice' });
+    await env.orchestrator.handleRoutedMessage(
+      { kind: 'owner_group_message' },
+      msg('o2', 'g-sales@g.us', '!bond', { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })
+    );
+    expect(env.sentGroup.at(-1)).toEqual({ jid: 'g-sales@g.us', text: 'Handled: hi' });
   });
 
   it("shows the agent the Owner's own group messages as style examples", async () => {
