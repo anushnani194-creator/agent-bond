@@ -2,6 +2,7 @@ import React, { useEffect, useMemo, useRef, useState } from 'react';
 import { ChevronDown, MessageSquare, RefreshCw, Search } from 'lucide-react';
 import { apiFetch } from '../api';
 import type { StatusPayload, SyncedGroup } from '../types';
+import { replyRuleText } from '../types';
 import { Button, Switch, groupColor, initials, timeAgo, toMs } from '../ui';
 
 interface Props {
@@ -196,8 +197,7 @@ export const GroupsPage: React.FC<Props> = ({ groups, deskJid, status, focusJid,
                         <span className={`block truncate text-[15px] ${g.isActive ? 'font-semibold' : 'text-zinc-800'}`}>{g.subject}</span>
                         <span className="block truncate text-[13px] text-zinc-500">
                           @{g.handle} · {g.participantCount} members
-                          {g.isActive &&
-                            (g.isPaused ? ' · paused' : g.triggerMode === 'mention_only' ? ' · replies when @mentioned' : ' · replies to work messages')}
+                          {g.isActive && ` · ${replyRuleText(g)}`}
                         </span>
                       </span>
                       {g.isActive && (
@@ -257,6 +257,39 @@ const GroupDetails: React.FC<{
   const field = 'h-10 w-full rounded-[10px] border border-stone-300 bg-white px-3 text-sm outline-none focus:border-teal-700';
   return (
     <div className="flex flex-col gap-4 border-t border-stone-100 bg-stone-50/70 px-4 py-4 sm:pl-[68px]">
+      <div className="flex flex-col gap-3">
+        <div className="flex items-start justify-between gap-3">
+          <span className="text-sm">
+            <span className="font-semibold text-zinc-700">Agent replies to members here</span>
+            <span className="block text-[12px] text-zinc-500">
+              {g.autoReply === false
+                ? 'Read only: messages are saved and searchable, but nobody gets an answer, even when they tag you. Your own !bond and @group commands still work.'
+                : 'Members get answers on their own, as set below.'}
+            </span>
+          </span>
+          <Switch
+            label={`Agent replies in ${g.subject}`}
+            checked={g.autoReply !== false}
+            onChange={(on) => void onUpdate(g, { autoReply: on }, on ? `The agent will reply in ${g.subject}` : `${g.subject} is now read only`)}
+          />
+        </div>
+        <div className="flex items-start justify-between gap-3">
+          <span className="text-sm">
+            <span className="font-semibold text-zinc-700">Team can ask with #bond</span>
+            <span className="block text-[12px] text-zinc-500">
+              Internal groups only. Anyone here who writes “#bond …” gets a quick, read-only answer from the business Gmail, Sheets and
+              Stripe, labelled “🤖 Bond:”. They can read everything in those accounts.
+            </span>
+          </span>
+          <Switch
+            label={`#bond look-ups in ${g.subject}`}
+            checked={Boolean(g.lookup)}
+            onChange={(on) => void onUpdate(g, { lookup: on }, on ? `#bond is on in ${g.subject}` : `#bond is off in ${g.subject}`)}
+          />
+        </div>
+      </div>
+
+      {g.autoReply !== false && (
       <fieldset className="m-0 flex flex-col gap-1.5 border-0 p-0">
         <legend className="mb-1.5 text-[13px] font-semibold text-zinc-700">When should the agent reply?</legend>
         {(
@@ -280,6 +313,7 @@ const GroupDetails: React.FC<{
           </label>
         ))}
       </fieldset>
+      )}
 
       <div className="grid gap-3 sm:grid-cols-2">
         <label className="flex flex-col gap-1 text-[13px] font-semibold text-zinc-700">

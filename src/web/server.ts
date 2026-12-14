@@ -312,6 +312,12 @@ export class ControlCenterServer {
   }
 
   /** The Bond Desk group, with a warning when someone else has joined it. */
+  /** A group plus who the agent answers there (the reply switch and `#bond` look-ups live in settings). */
+  private withReplyRules<T extends { jid: string }>(g: T): T & { autoReply: boolean; lookup: boolean } {
+    const rt = this.deps.orchestrator.runtimeState;
+    return { ...g, autoReply: rt.canAutoReplyInGroup(g.jid), lookup: rt.canLookupInGroup(g.jid) };
+  }
+
   private deskInfo(): { jid: string; subject: string; participantCount: number; warning: string | null } | null {
     const jid = this.deps.transport.getOwnerDeskJid?.() ?? null;
     if (!jid) return null;
@@ -608,7 +614,7 @@ export class ControlCenterServer {
         syncedAt: result.syncedAt,
         groupsSynced: result.groups.length,
         contactsSynced: result.contacts.length,
-        groups: this.deps.db.listSyncedGroups(),
+        groups: this.deps.db.listSyncedGroups().map((g) => this.withReplyRules(g)),
         contacts: this.deps.db.listSyncedContacts(),
       });
       return;
@@ -755,7 +761,7 @@ export class ControlCenterServer {
       // `?synced=1` skips the live WhatsApp query (slow with hundreds of groups); the UI uses it on every refresh.
       const liveGroups =
         url.searchParams.get('synced') === '1' ? [] : await this.deps.transport.listGroups().catch(() => []);
-      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced, deskJid: this.deskInfo()?.jid ?? null });
+      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced.map((g) => this.withReplyRules(g)), deskJid: this.deskInfo()?.jid ?? null });
       return;
     }
 
@@ -787,8 +793,23 @@ export class ControlCenterServer {
         sendJson(res, 404, { error: 'Group not found' });
         return;
       }
+      // Who the agent answers here: everyone on its own (autoReply) and/or teammates' `#bond` look-ups.
+      const rt = this.deps.orchestrator.runtimeState;
+      if (typeof body['autoReply'] === 'boolean') {
+        const current = rt.getAutoReplyGroupJids() ?? this.deps.db.listSyncedGroups(true).map((g) => g.jid);
+        const next = new Set(current);
+        if (body['autoReply']) next.add(jid);
+        else next.delete(jid);
+        rt.setAutoReplyGroupJids([...next]);
+      }
+      if (typeof body['lookup'] === 'boolean') {
+        const next = new Set(rt.getLookupGroupJids());
+        if (body['lookup']) next.add(jid);
+        else next.delete(jid);
+        rt.setLookupGroupJids([...next]);
+      }
       this.deps.orchestrator.refreshTransportActiveGroups();
-      sendJson(res, 200, { ok: true, group: updated });
+      sendJson(res, 200, { ok: true, group: this.withReplyRules(updated) });
       return;
     }
 

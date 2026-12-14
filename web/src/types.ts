@@ -73,6 +73,10 @@ export interface SyncedGroup {
   isActive: boolean;
   isPaused: boolean;
   triggerMode: 'mention_only' | 'all_work';
+  /** The agent answers members here on its own. Off = read only (your !bond / @group still work). */
+  autoReply?: boolean;
+  /** Teammates can ask read-only look-ups with #bond. */
+  lookup?: boolean;
   replyToOwnerTriggers: boolean;
   toneInstructions: string;
   replySignature: string;
@@ -285,4 +289,13 @@ export interface AgentOverview {
   };
   allowedTools: Array<{ id: string; label: string }>;
   skills: Array<{ name: string; description: string }>;
+}
+
+/** One line on who the agent answers in a group, shared by the Groups page and the Chat header. */
+export function replyRuleText(g: SyncedGroup): string {
+  if (!g.isActive) return 'agent not watching';
+  if (g.isPaused) return 'agent paused here';
+  if (g.autoReply === false) return g.lookup ? 'read only · team can ask #bond' : 'read only · never replies';
+  const base = g.triggerMode === 'mention_only' ? 'replies when @mentioned' : 'replies to work messages';
+  return g.lookup ? `${base} · team can ask #bond` : base;
 }

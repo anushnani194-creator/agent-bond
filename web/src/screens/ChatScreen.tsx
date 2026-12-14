@@ -20,6 +20,7 @@ import {
 import { apiFetch, fileUrl, uploadFile, type UploadedFile } from '../api';
 import { PermissionCard } from '../PermissionCard';
 import type { ApprovalView, FeedMessage, FeedPayload, OwnerChatEntry, PermissionRequestView, SyncedGroup } from '../types';
+import { replyRuleText } from '../types';
 import { Avatar, Button, GroupChip, GroupDot, dayLabel, formatTime, groupColor, initials, toMs } from '../ui';
 
 type Filter = 'all' | 'asked' | 'agent' | 'docs';
@@ -268,13 +269,7 @@ export const ChatScreen: React.FC<Props> = ({
                 ) : (
                   <>
                     {activeGroup.participantCount} members ·{' '}
-                    {!activeGroup.isActive
-                      ? 'agent not watching'
-                      : activeGroup.isPaused
-                        ? 'agent paused here'
-                        : activeGroup.triggerMode === 'mention_only'
-                          ? 'agent answers when @mentioned'
-                          : 'agent answers work messages'}
+                    {replyRuleText(activeGroup)}
                   </>
                 )}
               </p>

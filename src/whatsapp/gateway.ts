@@ -721,11 +721,21 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
           continue;
         }
         const normalized = this.normalizeBaileysMessage(rawMsg);
-        if (!normalized) continue;
-        if (this.seenMessageIds.has(normalized.waMessageId)) continue;
+        const trace = (outcome: string) => this.trace(event.type, rawMsg, outcome);
+        if (!normalized) {
+          trace(`dropped: no usable content (${Object.keys(rawMsg.message ?? {}).join(',') || 'empty'}; stub ${rawMsg.messageStubType ?? '-'})`);
+          continue;
+        }
+        if (this.seenMessageIds.has(normalized.waMessageId)) {
+          trace('dropped: already seen');
+          continue;
+        }
         if (offline) {
           const ownEcho = normalized.fromMe && (this.sentMessageIds.has(normalized.waMessageId) || /^3EB0/i.test(normalized.waMessageId));
-          if (ownEcho || Date.now() - normalized.timestampMs > OFFLINE_MAX_AGE_MS) continue;
+          if (ownEcho || Date.now() - normalized.timestampMs > OFFLINE_MAX_AGE_MS) {
+            trace(ownEcho ? 'dropped: own echo (held message)' : 'dropped: older than 6h');
+            continue;
+          }
         }
         this.seenMessageIds.add(normalized.waMessageId);
         if (this.seenMessageIds.size > 5000) this.seenMessageIds.delete(this.seenMessageIds.values().next().value!);
@@ -758,6 +768,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
           deskJid: this.ownerDeskJid,
         });
 
+        trace(`route ${route.kind}${route.kind === 'ignored' ? ` (${route.reason})` : ''}`);
         if (route.kind === 'ignored') {
           continue;
         }
@@ -768,6 +779,19 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         this.emit('routed_message', { route, message: normalized });
       }
     });
+  }
+
+  /**
+   * WA_TRACE=1: one line per incoming message in data/logs/trace.log — chat, from-me, type and what
+   * happened to it. No message text. For finding out why a message got no answer.
+   */
+  private trace(type: string, raw: WAMessage, outcome: string): void {
+    if (process.env.WA_TRACE !== '1') return;
+    const k = raw.key;
+    const own = this.ownJids.includes(normalizeJid(k.remoteJid)) ? ' [own chat]' : '';
+    const desk = this.ownerDeskJid && normalizeJid(k.remoteJid) === this.ownerDeskJid ? ' [desk]' : '';
+    const line = `${new Date().toISOString()} ${type} ${k.remoteJid}${own}${desk} fromMe=${Boolean(k.fromMe)} id=${(k.id ?? '').slice(0, 6)}… ${outcome}\n`;
+    fs.appendFile(path.join(this.config.dataDir, 'logs', 'trace.log'), line, () => {});
   }
 
   /** Counts held messages handed over after a reconnect, and reports them once. */
