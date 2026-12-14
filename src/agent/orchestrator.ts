@@ -350,7 +350,7 @@ export class AgentOrchestrator extends EventEmitter {
     this.emit('message_recorded', saved);
 
     const prefix = this.runtimeState.getOwnerTriggerPrefix();
-    // `!bond …` (or `#bond …`) anywhere in the Owner's message: "can you check this !bond".
+    // A message starting with `!` (or `!bond` / `#bond`) is a command for the agent.
     const instruction = ownerSummon(saved.transcript || saved.body, prefix);
     if (!instruction || this.runtimeState.isMasterPaused()) return;
 
@@ -1695,14 +1695,16 @@ export function isMemberLookup(text: string): boolean {
   return /(^|[\s(])#bond(?![\w-])/i.test(text ?? '');
 }
 
-/** The Owner's `!bond …` (or `#bond …`) anywhere in their message → the instruction without the tag. */
+/**
+ * The Owner's command in a group: a message that STARTS with `!` (`! tell eshwar hi`, `!bond …`,
+ * `#bond …`) → the instruction without the tag. A bare `!` / `!bond` is a hello.
+ */
 export function ownerSummon(text: string, prefix = '!bond'): string | null {
-  const esc = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`(^|[\\s(])(?:${esc}|#bond)(?![\\w-])[\\s:,]*`, 'i');
   const t = (text ?? '').trim();
-  if (!re.test(t)) return null;
-  const rest = t.replace(re, '$1').replace(/\s+/g, ' ').trim();
-  // A bare "!bond" is a hello: greet briefly and ask what's needed.
+  const esc = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const tag = new RegExp(`^(?:${esc}|#bond)(?![\\w-])|^!`, 'i').exec(t);
+  if (!tag) return null;
+  const rest = t.slice(tag[0].length).replace(/^[\s:,]+/, '').replace(/\s+/g, ' ').trim();
   return rest || 'hi';
 }
 

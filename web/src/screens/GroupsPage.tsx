@@ -188,7 +188,7 @@ const GroupDetails: React.FC<{
   return (
     <div className="flex flex-col gap-4 border-t border-stone-100 bg-stone-50/70 px-4 py-4 sm:pl-[68px]">
       <p className="m-0 text-[13px] text-zinc-600">
-        The agent reads every message here, and your own <b>!bond …</b> gets a direct answer.{' '}
+        The agent reads every message here, and a message of yours starting with <b>!</b> (e.g. <b>! tell Eshwar hi</b>) gets a direct answer.{' '}
         {g.rule === 'auto' ? (
           <>It answers everyone here directly.</>
         ) : (

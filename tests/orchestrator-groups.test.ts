@@ -390,7 +390,7 @@ describe('Never post for a member without the Owner', () => {
     ]);
   });
 
-  it('answers everyone directly in an auto-reply group, #bond look-ups in internal groups, and !bond anywhere in my message', async () => {
+  it('answers everyone directly in an auto-reply group, #bond look-ups in internal groups, and my ! commands at the start of a message', async () => {
     const env = makeTestEnv();
     await env.orchestrator.syncDirectoryFromTransport();
     for (const jid of ['g-fin@g.us', 'g-sales@g.us', 'g-ops@g.us']) env.db.updateGroupConfig(jid, { isActive: true });
@@ -413,12 +413,18 @@ describe('Never post for a member without the Owner', () => {
     await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('l3', 'g-sales@g.us', '#bond what does Acme owe?', { isMentioned: false, senderJid: '9l3@s.whatsapp.net' }));
     expect(env.getBrainCalls()).toHaveLength(calls);
 
-    // My own !bond anywhere in the message, in any active group.
+    // My own command: a message starting with "!", in any active group.
     await env.orchestrator.handleRoutedMessage(
       { kind: 'owner_group_message' },
-      msg('o1', 'g-sales@g.us', 'can you check the Acme invoice !bond', { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })
+      msg('o1', 'g-sales@g.us', '! can you check the Acme invoice', { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })
     );
     expect(env.sentGroup.at(-1)).toEqual({ jid: 'g-sales@g.us', text: 'Handled: can you check the Acme invoice' });
+    // Only at the start: a "!" or "!bond" at the end is just my message.
+    const before = env.getBrainCalls().length;
+    for (const [id, body] of [['o3', 'great news!'], ['o4', 'check the invoice !bond']]) {
+      await env.orchestrator.handleRoutedMessage({ kind: 'owner_group_message' }, msg(id, 'g-sales@g.us', body, { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false }));
+    }
+    expect(env.getBrainCalls()).toHaveLength(before);
     await env.orchestrator.handleRoutedMessage(
       { kind: 'owner_group_message' },
       msg('o2', 'g-sales@g.us', '!bond', { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })

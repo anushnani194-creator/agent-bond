@@ -300,7 +300,7 @@ export interface AgentOverview {
 export function replyRuleText(g: SyncedGroup): string {
   if (!g.isActive) return 'agent not watching';
   if (g.isPaused) return 'reads only · paused';
-  if (g.rule === 'auto') return 'answers everyone directly · your !bond';
-  if (g.rule === 'lookup') return 'team #bond look-ups (read-only) · your !bond · drafts when you\'re mentioned';
-  return 'your !bond · drafts for you when you\'re mentioned';
+  if (g.rule === 'auto') return 'answers everyone directly · your ! commands';
+  if (g.rule === 'lookup') return 'team #bond look-ups (read-only) · your ! commands · drafts when you\'re mentioned';
+  return 'your ! commands · drafts for you when you\'re mentioned';
 }
