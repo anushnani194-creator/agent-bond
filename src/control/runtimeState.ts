@@ -38,6 +38,41 @@ export class RuntimeControlPlane {
     this.db.setSetting('master_paused', paused ? 'true' : 'false');
   }
 
+  /** Groups where the agent answers members directly, without asking (e.g. Bond-Testing). */
+  public getAutoReplyGroupJids(): string[] {
+    return this.readJidList('group_auto_reply_jids');
+  }
+
+  public setAutoReplyGroupJids(jids: string[]): void {
+    this.db.setSetting('group_auto_reply_jids', JSON.stringify(jids));
+  }
+
+  public canAutoReplyInGroup(groupJid: string): boolean {
+    return this.getAutoReplyGroupJids().includes(groupJid);
+  }
+
+  /** Internal groups where members may ask read-only look-ups with `#bond …`. */
+  public getLookupGroupJids(): string[] {
+    return this.readJidList('hashbond_group_jids');
+  }
+
+  public setLookupGroupJids(jids: string[]): void {
+    this.db.setSetting('hashbond_group_jids', JSON.stringify(jids));
+  }
+
+  public canLookupInGroup(groupJid: string): boolean {
+    return this.getLookupGroupJids().includes(groupJid);
+  }
+
+  private readJidList(key: string): string[] {
+    try {
+      const list = JSON.parse(this.db.getSetting(key) || '[]');
+      return Array.isArray(list) ? list.map(String) : [];
+    } catch {
+      return [];
+    }
+  }
+
   /** Quiet window that bundles rapid-fire messages from one sender into one agent run. */
   public getDebounceMs(): number {
     return this.numberSetting('debounce_ms', 6000);

@@ -358,7 +358,7 @@ describe('Never post for a member without the Owner', () => {
     ...extra,
   });
 
-  it('drafts mentions in every group, ignores #bond and @bond text, and posts only the Owner\'s own !bond / #bond', async () => {
+  it('drafts mentions in every group, ignores members’ #bond / @bond outside internal groups, and posts only the Owner\'s own !bond / #bond', async () => {
     const env = makeTestEnv();
     await env.orchestrator.syncDirectoryFromTransport();
     env.db.updateGroupConfig('g-fin@g.us', { isActive: true });
@@ -388,6 +388,37 @@ describe('Never post for a member without the Owner', () => {
       { jid: 'g-sales@g.us', text: 'Handled: tell them the invoice is paid' },
       { jid: 'g-sales@g.us', text: 'Handled: say thanks' },
     ]);
+  });
+
+  it('answers everyone directly in an auto-reply group, #bond look-ups in internal groups, and !bond anywhere in my message', async () => {
+    const env = makeTestEnv();
+    await env.orchestrator.syncDirectoryFromTransport();
+    for (const jid of ['g-fin@g.us', 'g-sales@g.us', 'g-ops@g.us']) env.db.updateGroupConfig(jid, { isActive: true });
+    env.runtimeState.setAutoReplyGroupJids(['g-ops@g.us']); // "Bond-Testing"
+    env.runtimeState.setLookupGroupJids(['g-fin@g.us']); // an internal group
+
+    // Auto-reply group: a member's question is answered directly, chatter is not.
+    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('a1', 'g-ops@g.us', 'What is the status of the Acme invoice?', { isMentioned: false }));
+    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('a2', 'g-ops@g.us', 'ok 👍', { isMentioned: false, senderJid: '9a2@s.whatsapp.net' }));
+    expect(env.sentGroup).toEqual([{ jid: 'g-ops@g.us', text: 'Handled: What is the status of the Acme invoice?' }]);
+
+    // Internal group: #bond → a direct, labelled, read-only look-up. Other chatter: stored only.
+    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('l1', 'g-fin@g.us', '#bond what does Acme owe?', { isMentioned: false, senderJid: '9l1@s.whatsapp.net' }));
+    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('l2', 'g-fin@g.us', 'lunch?', { isMentioned: false, senderJid: '9l2@s.whatsapp.net' }));
+    expect(env.sentGroup.at(-1)).toEqual({ jid: 'g-fin@g.us', text: '🤖 Bond: Handled: #bond what does Acme owe?' });
+    expect(env.getBrainCalls().at(-1)).toMatchObject({ lookup: true, trust: 'group' });
+
+    // #bond in a group that is not internal: nothing.
+    const calls = env.getBrainCalls().length;
+    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('l3', 'g-sales@g.us', '#bond what does Acme owe?', { isMentioned: false, senderJid: '9l3@s.whatsapp.net' }));
+    expect(env.getBrainCalls()).toHaveLength(calls);
+
+    // My own !bond anywhere in the message, in any active group.
+    await env.orchestrator.handleRoutedMessage(
+      { kind: 'owner_group_message' },
+      msg('o1', 'g-sales@g.us', 'can you check the Acme invoice !bond', { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })
+    );
+    expect(env.sentGroup.at(-1)).toEqual({ jid: 'g-sales@g.us', text: 'Handled: can you check the Acme invoice' });
   });
 
   it("shows the agent the Owner's own group messages as style examples", async () => {

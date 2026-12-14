@@ -254,6 +254,8 @@ export interface TaskRecord {
 export type TaskJobKind = 'member' | 'summon' | 'followup' | 'owner_cmd' | 'sched';
 
 export interface TaskJob {
+  /** A member's `#bond …` look-up in an internal group: read-only tools, small jobs only. */
+  lookup?: boolean;
   kind: TaskJobKind;
   /** The message(s) it answers, oldest first; bundled messages are answered together. */
   messageIds: number[];

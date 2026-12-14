@@ -310,6 +310,12 @@ export class ControlCenterServer {
   }
 
   /** The Bond Desk group, with a warning when someone else has joined it. */
+  /** What the agent does for members there: answers everyone, #bond look-ups, or drafts on a mention. */
+  private withRule<T extends { jid: string }>(g: T): T & { rule: 'auto' | 'lookup' | 'drafts' } {
+    const rt = this.deps.orchestrator.runtimeState;
+    return { ...g, rule: rt.canAutoReplyInGroup(g.jid) ? 'auto' : rt.canLookupInGroup(g.jid) ? 'lookup' : 'drafts' };
+  }
+
   private deskInfo(): { jid: string; subject: string; participantCount: number; warning: string | null } | null {
     const jid = this.deps.transport.getOwnerDeskJid?.() ?? null;
     if (!jid) return null;
@@ -606,7 +612,7 @@ export class ControlCenterServer {
         syncedAt: result.syncedAt,
         groupsSynced: result.groups.length,
         contactsSynced: result.contacts.length,
-        groups: this.deps.db.listSyncedGroups(),
+        groups: this.deps.db.listSyncedGroups().map((g) => this.withRule(g)),
         contacts: this.deps.db.listSyncedContacts(),
       });
       return;
@@ -753,7 +759,7 @@ export class ControlCenterServer {
       // `?synced=1` skips the live WhatsApp query (slow with hundreds of groups); the UI uses it on every refresh.
       const liveGroups =
         url.searchParams.get('synced') === '1' ? [] : await this.deps.transport.listGroups().catch(() => []);
-      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced, deskJid: this.deskInfo()?.jid ?? null });
+      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced.map((g) => this.withRule(g)), deskJid: this.deskInfo()?.jid ?? null });
       return;
     }
 
@@ -786,7 +792,7 @@ export class ControlCenterServer {
         return;
       }
       this.deps.orchestrator.refreshTransportActiveGroups();
-      sendJson(res, 200, { ok: true, group: updated });
+      sendJson(res, 200, { ok: true, group: this.withRule(updated) });
       return;
     }
 

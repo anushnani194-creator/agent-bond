@@ -78,6 +78,8 @@ export interface SyncedGroup {
   replySignature: string;
   participantCount: number;
   syncedAt: string;
+  /** What the agent does for members: answers everyone, #bond look-ups, or drafts on a mention. */
+  rule?: 'auto' | 'lookup' | 'drafts';
 }
 
 export interface SyncedContact {
@@ -297,6 +299,8 @@ export interface AgentOverview {
 /** One line on what the agent does in a group, shared by the Groups page and the Chat header. */
 export function replyRuleText(g: SyncedGroup): string {
   if (!g.isActive) return 'agent not watching';
-  if (g.isPaused) return 'reads only · drafts paused';
-  return 'reads all · drafts for you when you\'re mentioned';
+  if (g.isPaused) return 'reads only · paused';
+  if (g.rule === 'auto') return 'answers everyone directly · your !bond';
+  if (g.rule === 'lookup') return 'team #bond look-ups (read-only) · your !bond · drafts when you\'re mentioned';
+  return 'your !bond · drafts for you when you\'re mentioned';
 }

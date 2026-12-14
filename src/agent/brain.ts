@@ -11,6 +11,8 @@ import { AgentOutputSchema, type AgentOutput, type GroupMessageRecord, type Hist
  */
 
 export interface AgentRunContext {
+  /** A member's `#bond …` look-up in an internal group: read-only tools, small jobs only. */
+  lookup?: boolean;
   message: GroupMessageRecord;
   recentHistory: GroupMessageRecord[];
   historySearchHits: HistorySearchHit[];
@@ -335,6 +337,20 @@ export function buildAgentPrompt(ctx: AgentRunContext): string {
     '(money, promises on the Owner\'s behalf, anything sensitive or uncertain). Otherwise just reply like a person would —',
     'natural and short, no logs, JSON or tool names. Return JSON matching the schema.'
   );
+  if (ctx.lookup && !owner) {
+    lines.push(
+      '',
+      '=== #BOND LOOK-UP FROM A TEAMMATE ===',
+      `${ctx.message.senderName} is on the Owner's internal team and asked you with "#bond". Answer them in the group (should_reply: true).`,
+      'You may ONLY look things up: the business Gmail, Google Sheets and Stripe, read-only. You cannot send, edit, create,',
+      'delete, label or move anything, and you cannot run programs — do not try.',
+      'Only small jobs: a quick fact, a status, an amount, a short list (a few look-ups, about a minute).',
+      'If they ask you to change or send something, or for a big job (a full report, many sheets or months, long analysis),',
+      'say kindly in one line that you can only look things up quickly and that the Owner will handle it — then stop.',
+      'Keep the answer short and exact: names, amounts, dates, invoice numbers. Never share passwords, OTPs or bank logins.'
+    );
+  }
+
   return lines.join('\n');
 }
 

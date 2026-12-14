@@ -188,8 +188,16 @@ const GroupDetails: React.FC<{
   return (
     <div className="flex flex-col gap-4 border-t border-stone-100 bg-stone-50/70 px-4 py-4 sm:pl-[68px]">
       <p className="m-0 text-[13px] text-zinc-600">
-        The agent reads every message here. When someone <b>tags you</b> or <b>replies to your message</b>, it writes a draft and sends it to
-        your “Message yourself” chat. Nothing is posted here until you approve it.
+        The agent reads every message here, and your own <b>!bond …</b> gets a direct answer.{' '}
+        {g.rule === 'auto' ? (
+          <>It answers everyone here directly.</>
+        ) : (
+          <>
+            {g.rule === 'lookup' && <>Teammates can ask <b>#bond …</b> for quick read-only look-ups (Gmail, Sheets, Stripe), answered as “🤖 Bond:”. </>}
+            When someone <b>tags you</b> or <b>replies to your message</b>, you get a draft in your “Message yourself” chat; nothing is posted
+            until you approve it.
+          </>
+        )}
       </p>
       <label className="flex max-w-xs flex-col gap-1 text-[13px] font-semibold text-zinc-700">
         Short name (for @{g.handle} in your chat)
