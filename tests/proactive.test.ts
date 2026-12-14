@@ -3,18 +3,14 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AgentBrain, AgentResult, AgentRunContext } from '../src/agent/brain.js';
-import { ClaudeCodeRunner } from '../src/agent/claudeRunner.js';
 import { AgentOrchestrator } from '../src/agent/orchestrator.js';
 import {
   addFollowUps,
   backupNow,
   isQuietHour,
   listFollowUps,
-  listTrusted,
   readProactiveSettings,
   ROUTINES,
-  setTrusted,
-  trustedSender,
 } from '../src/agent/proactive.js';
 import { ProactiveEngine } from '../src/agent/proactiveEngine.js';
 import { writePolicy } from '../src/agent/toolPolicy.js';
@@ -141,7 +137,7 @@ describe('follow-ups the agent sets for itself', () => {
     outputs.push(out(null, { follow_ups: [{ at: soon(5), about: 'Ravi said he will pay INV-004 by Monday', group: 'here' }], cancel_follow_ups: [1] }));
     await orch.handleRoutedMessage(
       { kind: 'member_group_message' },
-      { waMessageId: 'm1', remoteJid: GROUP, senderJid: '2@s.whatsapp.net', senderName: 'Ravi', fromMe: false, body: 'I will pay the Acme invoice by Monday', mediaType: 'text', timestampMs: Date.now(), quotedWaMessageId: null }
+      { waMessageId: 'm1', remoteJid: GROUP, senderJid: '2@s.whatsapp.net', senderName: 'Ravi', fromMe: false, body: 'I will pay the Acme invoice by Monday', mediaType: 'text', timestampMs: Date.now(), quotedWaMessageId: null, isReplyToOwner: true }
     );
     await tick();
     expect(calls[0].followUps).toEqual([]); // the private reminder isn't shown to a group run
@@ -243,44 +239,15 @@ describe('the proactive engine', () => {
   });
 });
 
-describe('trusted teammates', () => {
-  it('lets a trusted teammate get look-ups and drafts in groups, still never money', async () => {
-    const { config, db, orch, outputs, calls } = setup();
-    writePolicy(config.agentWorkspaceDir, {
-      businessAccount: 'x',
-      privateReads: true,
-      workbench: true,
-      connectors: { mcp__claude_ai_Gmail_1bbd615a: { enabled: true } },
-      knownTools: ['mcp__claude_ai_Gmail_1bbd615a__search_threads', 'mcp__claude_ai_Gmail_1bbd615a__send_message'],
-    });
-    setTrusted(db, { jid: '919888777@s.whatsapp.net', name: 'Sai' }, true);
-    expect(trustedSender(db, '919888777:12@s.whatsapp.net')?.name).toBe('Sai');
-    outputs.push(out('Found it, Sai — Acme’s last mail was on Monday.'));
-    await orch.handleRoutedMessage(
-      { kind: 'member_group_message' },
-      { waMessageId: 'm2', remoteJid: GROUP, senderJid: '919888777@s.whatsapp.net', senderName: 'Sai', fromMe: false, body: '@bond when did acme last email us?', mediaType: 'text', timestampMs: Date.now(), quotedWaMessageId: null }
-    );
-    await tick();
-    expect(calls[0]).toMatchObject({ trust: 'group', trustedSender: 'Sai' });
-    const args = new ClaudeCodeRunner(config).buildArgs(calls[0]);
-    const allowed = args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools'));
-    expect(allowed).toContain('mcp__claude_ai_Gmail_1bbd615a__search_threads');
-    expect(allowed).not.toContain('mcp__claude_ai_Gmail_1bbd615a__send_message');
-    expect(args).toContain('--disallowedTools'); // still no programs in groups
-    setTrusted(db, { jid: '919888777@s.whatsapp.net', name: 'Sai' }, false);
-    expect(listTrusted(db)).toEqual([]);
-  });
-});
-
 describe('WhatsApp controls', () => {
-  it('#stop, #resume, #status, #reminders, #forget, #mute, #trust', async () => {
+  it('#stop, #resume, #status, #reminders, #forget, #mute', async () => {
     const { db, desk, runtime, self } = setup();
     db.upsertSyncedContact({ jid: '91777@s.whatsapp.net', phone: '91777', displayName: 'Priya Kumar' });
     await desk.handleIncoming(selfMsg('#stop'));
     expect(runtime.isMasterPaused()).toBe(true);
     expect(self.at(-1)).toMatch(/Stopped/);
     await desk.handleIncoming(selfMsg('# status'));
-    expect(self.at(-1)).toMatch(/Stopped.*#resume/s);
+    expect(self.at(-1)).toMatch(/Stopped.*\*resume\*/s);
     await desk.handleIncoming(selfMsg('#resume'));
     expect(runtime.isMasterPaused()).toBe(false);
 
@@ -295,11 +262,6 @@ describe('WhatsApp controls', () => {
     await desk.handleIncoming(selfMsg('#unmute'));
     expect(readProactiveSettings(db).enabled).toBe(true);
 
-    await desk.handleIncoming(selfMsg('#trust priya'));
-    expect(listTrusted(db).map((p) => p.name)).toEqual(['Priya Kumar']);
-    expect(self.at(-1)).toMatch(/Priya Kumar is now trusted/);
-    await desk.handleIncoming(selfMsg('#untrust priya'));
-    expect(listTrusted(db)).toEqual([]);
   });
 
   it('says "On it" when an answer takes a while', async () => {

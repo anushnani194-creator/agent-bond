@@ -171,16 +171,10 @@ describe('v2 Phase 4: Control Center REST APIs & React SPA Serving', () => {
     });
     expect(actRes.status).toBe(200);
 
-    // 4. Reply rules show up in the group list, and the switches change them.
-    const listGroups = async () =>
-      ((await (await fetch(`${base}/api/groups?synced=1`, { headers })).json()) as { syncedGroups: Array<{ jid: string; autoReply: boolean; lookup: boolean }> }).syncedGroups.find((g) => g.jid === 'g-ops@g.us')!;
-    expect(await listGroups()).toMatchObject({ autoReply: true, lookup: false });
-    const setRule = (patch: Record<string, unknown>) =>
-      fetch(`${base}/api/groups/config`, { method: 'POST', headers, body: JSON.stringify({ jid: 'g-ops@g.us', ...patch }) });
-    expect((await (await setRule({ autoReply: false, lookup: true })).json()).group).toMatchObject({ autoReply: false, lookup: true });
-    expect(await listGroups()).toMatchObject({ autoReply: false, lookup: true });
-    await setRule({ autoReply: true, lookup: false });
-    expect(await listGroups()).toMatchObject({ autoReply: true, lookup: false });
+    // 4. No per-group reply rules any more: one rule everywhere (mention → draft for the Owner).
+    const listed = ((await (await fetch(`${base}/api/groups?synced=1`, { headers })).json()) as { syncedGroups: Array<Record<string, unknown>> }).syncedGroups.find((g) => g.jid === 'g-ops@g.us')!;
+    expect(listed).toMatchObject({ isActive: true, handle: 'finance' });
+    expect(listed).not.toHaveProperty('autoReply');
 
     // 5. Master Pause toggle via `/api/control`
     const pauseRes = await fetch(`${base}/api/control`, {

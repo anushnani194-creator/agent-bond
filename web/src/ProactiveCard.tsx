@@ -1,5 +1,5 @@
-import React, { useCallback, useEffect, useMemo, useState } from 'react';
-import { BellRing, Loader2, Play, ShieldCheck, Trash2, UserPlus, X } from 'lucide-react';
+import React, { useCallback, useEffect, useState } from 'react';
+import { BellRing, Loader2, Play, Trash2 } from 'lucide-react';
 import { apiFetch } from './api';
 import { Button, Card, Switch, timeAgo, toMs } from './ui';
 
@@ -27,37 +27,27 @@ interface ProactivePayload {
   recent: Array<{ atMs: number; routine: string; text: string }>;
   backupLast: string | null;
 }
-interface TrustedPayload {
-  trusted: Array<{ jid: string; phone: string; name: string }>;
-  contacts: Array<{ jid: string; phone: string; name: string }>;
-}
 
 const hours = Array.from({ length: 24 }, (_, h) => h);
 const when = (iso: string) => new Date(iso).toLocaleString([], { weekday: 'short', day: 'numeric', month: 'short', hour: 'numeric', minute: '2-digit' });
 
 /**
  * "On its own": the routines the agent runs without being asked, the follow-ups it set for itself,
- * quiet hours, and the teammates it may help without asking the Owner.
+ * and quiet hours.
  */
 export const ProactiveCard: React.FC<{ onToast: (msg: string) => void }> = ({ onToast }) => {
   const [data, setData] = useState<ProactivePayload | null>(null);
-  const [trust, setTrust] = useState<TrustedPayload | null>(null);
   const [busy, setBusy] = useState<string | null>(null);
-  const [query, setQuery] = useState('');
   const [awake, setAwake] = useState<{ enabled: boolean; holding: boolean; reason: string; battery: { percent: number; charging: boolean } | null } | null>(null);
   const [newAbout, setNewAbout] = useState('');
   const [newAt, setNewAt] = useState('');
 
   const load = useCallback(async () => {
-    const [p, t] = await Promise.all([
-      apiFetch<ProactivePayload>('/api/agent/proactive').catch(() => null),
-      apiFetch<TrustedPayload>('/api/agent/trusted').catch(() => null),
-    ]);
+    const p = await apiFetch<ProactivePayload>('/api/agent/proactive').catch(() => null);
     if (p) setData(p);
     apiFetch<NonNullable<typeof awake>>('/api/system/awake')
       .then(setAwake)
       .catch(() => {});
-    if (t) setTrust(t);
   }, []);
 
   useEffect(() => {
@@ -77,26 +67,6 @@ export const ProactiveCard: React.FC<{ onToast: (msg: string) => void }> = ({ on
     }
     setBusy(null);
   }
-
-  async function setTrusted(jid: string, trusted: boolean, name: string) {
-    setBusy(`trust:${jid}`);
-    try {
-      const r = await apiFetch<{ trusted: TrustedPayload['trusted'] }>('/api/agent/trusted', { method: 'POST', body: { jid, trusted } });
-      setTrust((t) => (t ? { ...t, trusted: r.trusted } : t));
-      setQuery('');
-      onToast(trusted ? `${name} can now get look-ups and drafts without asking you` : `${name} is no longer trusted`);
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Failed');
-    }
-    setBusy(null);
-  }
-
-  const matches = useMemo(() => {
-    const q = query.trim().toLowerCase();
-    if (!trust || q.length < 2) return [];
-    const taken = new Set(trust.trusted.map((p) => p.jid));
-    return trust.contacts.filter((c) => !taken.has(c.jid) && (c.name.toLowerCase().includes(q) || c.phone.includes(q))).slice(0, 6);
-  }, [query, trust]);
 
   if (!data) {
     return (
@@ -259,61 +229,6 @@ export const ProactiveCard: React.FC<{ onToast: (msg: string) => void }> = ({ on
             Add
           </Button>
         </form>
-      </div>
-
-      <div>
-        <div className="mb-1 flex items-center gap-1.5 text-[12px] font-semibold uppercase tracking-wide text-zinc-500">
-          <ShieldCheck className="h-3.5 w-3.5" aria-hidden="true" /> Trusted teammates
-        </div>
-        <p className="m-0 mb-1.5 px-0.5 text-[12px] text-zinc-600">
-          In groups, it looks things up and makes drafts for these people without asking you. Money, sending email, sharing and
-          deleting still come to you. On WhatsApp: <code>trust Sai</code> in your Bond Desk (<code>#trust Sai</code> in the self-chat).
-        </p>
-        <div className="flex flex-wrap gap-1.5">
-          {(trust?.trusted ?? []).map((p) => (
-            <span key={p.jid} className="inline-flex items-center gap-1 rounded-full border border-teal-200 bg-teal-50 py-1 pl-2.5 pr-1 text-[13px] text-teal-900">
-              {p.name}
-              <button
-                type="button"
-                aria-label={`Stop trusting ${p.name}`}
-                onClick={() => void setTrusted(p.jid, false, p.name)}
-                className="flex h-5 w-5 items-center justify-center rounded-full hover:bg-teal-100"
-              >
-                <X className="h-3.5 w-3.5" aria-hidden="true" />
-              </button>
-            </span>
-          ))}
-          {trust && trust.trusted.length === 0 && <span className="text-[13px] text-zinc-500">Nobody yet.</span>}
-        </div>
-        <div className="relative mt-2 max-w-sm">
-          <label className="sr-only" htmlFor="trust-search">
-            Add a trusted teammate
-          </label>
-          <UserPlus className="pointer-events-none absolute left-3 top-2.5 h-4 w-4 text-zinc-400" aria-hidden="true" />
-          <input
-            id="trust-search"
-            value={query}
-            onChange={(e) => setQuery(e.target.value)}
-            placeholder="Add someone — type a name or number"
-            className="h-9 w-full rounded-lg border border-stone-300 bg-white pl-9 pr-3 text-[13px] outline-none focus:border-zinc-400"
-          />
-          {matches.length > 0 && (
-            <ul className="absolute z-10 m-0 mt-1 w-full list-none rounded-lg border border-stone-200 bg-white p-1 shadow-lg">
-              {matches.map((c) => (
-                <li key={c.jid}>
-                  <button
-                    type="button"
-                    onClick={() => void setTrusted(c.jid, true, c.name)}
-                    className="flex w-full items-center justify-between rounded-md px-2.5 py-1.5 text-left text-[13px] hover:bg-stone-100"
-                  >
-                    <span>{c.name}</span>
-                    <span className="text-[12px] text-zinc-500">+{c.phone}</span>
-                  </button>
-                </li>
-              ))}
-            </ul>
-          )}
-        </div>
       </div>
 
       {data.recent.length > 0 && (

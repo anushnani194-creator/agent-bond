@@ -195,22 +195,6 @@ describe('using the computer', () => {
     expect(group.slice(group.indexOf('--disallowedTools'))).toEqual(['--disallowedTools', 'Bash', 'Edit', 'Write', 'NotebookEdit']);
   });
 
-  it('gives a #bond look-up only the read tools of business Gmail, Sheets and Stripe', () => {
-    const { config } = setup();
-    const G = 'mcp__claude_ai_Gmail_1bbd615a', S = 'mcp__claude_ai_Google_Sheets_c6ee479c', ST = 'mcp__claude_ai_Stripe', D = 'mcp__claude_ai_Google_Drive_73dad09c', PG = 'mcp__claude_ai_Gmail';
-    writePolicy(config.agentWorkspaceDir, {
-      businessAccount: 'x', privateReads: true, workbench: true,
-      connectors: { [G]: { enabled: true }, [S]: { enabled: true }, [ST]: { enabled: true }, [D]: { enabled: true }, [PG]: { enabled: false } },
-      knownTools: [`${G}__search_threads`, `${G}__send_message`, `${G}__trash_thread`, `${S}__get_values`, `${S}__update_values`,
-        `${ST}__stripe_api_read`, `${ST}__stripe_api_write`, `${D}__search_files`, `${PG}__search_threads`],
-    } as never);
-    const runner = new ClaudeCodeRunner(config);
-    const args = runner.buildArgs({ message: {} as never, recentHistory: [], historySearchHits: [], trust: 'group', lookup: true });
-    const allowed = args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools'));
-    expect(allowed.sort()).toEqual([`${G}__search_threads`, `${S}__get_values`, `${ST}__stripe_api_read`].sort());
-    expect(args.slice(args.indexOf('--disallowedTools'))).toEqual(['--disallowedTools', 'Bash', 'Edit', 'Write', 'NotebookEdit']);
-  });
-
   it('looks back through history with tools/history', () => {
     const { config, db } = setup();
     db.addOwnerChat('owner', 'Invoice Serri admin company ₹2,500 + GST');
@@ -244,10 +228,11 @@ describe('journal and limits', () => {
         senderJid: '2@s.whatsapp.net',
         senderName: 'Sai',
         fromMe: false,
-        body: '@bond make an invoice for me',
+        body: '@Owner make an invoice for me',
         mediaType: 'text',
         timestampMs: Date.now(),
         quotedWaMessageId: null,
+        isMentioned: true,
       }
     );
     await new Promise((r) => setTimeout(r, 40));
@@ -266,7 +251,8 @@ describe('journal and limits', () => {
     orch2.restoreHeldMessages();
     await (orch2 as unknown as { answerHeldMessages: () => Promise<void> }).answerHeldMessages();
     await new Promise((r) => setTimeout(r, 40));
-    expect(sent.at(-1)?.text).toBe('Sure Sai — for which customer and amount?');
+    expect(db.listApprovals('pending')[0].draftReply).toBe('Sure Sai — for which customer and amount?'); // a draft, not posted
+    expect(sent.filter((m) => m.jid === GROUP)).toEqual([]);
     expect(db.getSetting('held_until_limit')).toBe('null');
     void orch;
     void outputs;

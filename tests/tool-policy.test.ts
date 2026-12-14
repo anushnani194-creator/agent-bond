@@ -246,13 +246,14 @@ describe('asking only when it matters', () => {
         mediaType: 'text',
         timestampMs: Date.now(),
         quotedWaMessageId: null,
+        isMentioned: true,
       }
     );
     await new Promise((r) => setTimeout(r, 30));
     expect(db.listPermissionRequests('pending')).toHaveLength(1);
   });
 
-  it('tells the group once that a reply is coming when Claude is out, then answers after the reset', async () => {
+  it('holds mentions while Claude is out, posts nothing, and drafts the answer after the reset', async () => {
     const { db, orch, outputs, out, sent } = setup();
     const limited: unknown[] = [];
     orch.on('agent_limited', (i) => limited.push(i));
@@ -272,18 +273,20 @@ describe('asking only when it matters', () => {
       mediaType: 'text' as const,
       timestampMs: Date.now(),
       quotedWaMessageId: null,
+      isMentioned: true,
     });
     await orch.handleRoutedMessage({ kind: 'member_group_message' }, msg('a', '@bond create an invoice for me'));
     await orch.handleRoutedMessage({ kind: 'member_group_message' }, msg('b', '@bond hello?'));
     await new Promise((r) => setTimeout(r, 40));
-    expect(sent).toEqual(['Got it, checking on this now — will update shortly.']);
+    expect(sent).toEqual([]); // nothing is posted in the group, not even a holding note
     expect(limited).toHaveLength(1);
 
     deps.brain.run = realRun;
     outputs.push(out('Sure — what amount and for which customer?'));
     await (orch as unknown as { answerHeldMessages: () => Promise<void> }).answerHeldMessages();
     await new Promise((r) => setTimeout(r, 40));
-    expect(sent.at(-1)).toBe('Sure — what amount and for which customer?');
+    expect(sent).toEqual([]);
+    expect(db.listApprovals('pending').map((a) => a.draftReply)).toContain('Sure — what amount and for which customer?');
   });
 
   it('turns "always" into "once" for money', async () => {

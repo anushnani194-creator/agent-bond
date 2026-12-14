@@ -38,49 +38,6 @@ export class RuntimeControlPlane {
     this.db.setSetting('master_paused', paused ? 'true' : 'false');
   }
 
-  /**
-   * Groups where the agent may answer members on its own. null (nothing saved) = every active group.
-   * Elsewhere it only reads and stores; the Owner's explicit actions (`!bond`, "send to @group",
-   * approving a draft) still work everywhere.
-   */
-  public getAutoReplyGroupJids(): string[] | null {
-    const raw = this.db.getSetting('group_auto_reply_jids');
-    if (raw === null || raw.trim() === '') return null;
-    try {
-      const list = JSON.parse(raw);
-      return Array.isArray(list) ? list.map(String) : null;
-    } catch {
-      return null;
-    }
-  }
-
-  public setAutoReplyGroupJids(jids: string[] | null): void {
-    this.db.setSetting('group_auto_reply_jids', jids === null ? '' : JSON.stringify(jids));
-  }
-
-  public canAutoReplyInGroup(groupJid: string): boolean {
-    const allowed = this.getAutoReplyGroupJids();
-    return allowed === null || allowed.includes(groupJid);
-  }
-
-  /** Internal groups where members may ask the agent read-only look-ups with `#bond …`. */
-  public getLookupGroupJids(): string[] {
-    try {
-      const list = JSON.parse(this.db.getSetting('hashbond_group_jids') ?? '[]');
-      return Array.isArray(list) ? list.map(String) : [];
-    } catch {
-      return [];
-    }
-  }
-
-  public setLookupGroupJids(jids: string[]): void {
-    this.db.setSetting('hashbond_group_jids', JSON.stringify(jids));
-  }
-
-  public canLookupInGroup(groupJid: string): boolean {
-    return this.getLookupGroupJids().includes(groupJid);
-  }
-
   /** Quiet window that bundles rapid-fire messages from one sender into one agent run. */
   public getDebounceMs(): number {
     return this.numberSetting('debounce_ms', 6000);

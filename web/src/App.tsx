@@ -45,9 +45,11 @@ function agentState(status: StatusPayload | null): { tone: string; label: string
   const conn = status?.whatsapp.connection;
   if (status?.whatsapp.enabled === false) return { tone: 'bg-zinc-400', label: 'WhatsApp switched off' };
   if (wa === 'connected') {
+    if (conn?.health === 'broken_link') return { tone: 'bg-rose-600', label: "WhatsApp can't read your messages — re-link on the Agent page" };
+    if (conn?.health === 'not_receiving') return { tone: 'bg-amber-500', label: 'WhatsApp connected but nothing is arriving — reconnect on the Agent page' };
     return paused
-      ? { tone: 'bg-zinc-400', label: 'Paused · WhatsApp connected' }
-      : { tone: 'bg-green-600', label: 'Working · WhatsApp connected' };
+      ? { tone: 'bg-zinc-400', label: 'Paused · WhatsApp working' }
+      : { tone: 'bg-green-600', label: 'Working · WhatsApp receiving' };
   }
   if (wa === 'reconnecting')
     return {
@@ -71,7 +73,6 @@ export const App: React.FC = () => {
   const [route, setRoute] = useState<Route>(() => parseHash(window.location.hash));
   const [status, setStatus] = useState<StatusPayload | null>(null);
   const [groups, setGroups] = useState<SyncedGroup[]>([]);
-  const [deskJid, setDeskJid] = useState<string | null>(null);
   const [refreshKey, setRefreshKey] = useState(0);
   const [prefill, setPrefill] = useState<string | null>(null);
   const [toast, setToast] = useState<string | null>(null);
@@ -99,11 +100,10 @@ export const App: React.FC = () => {
     try {
       const [st, g] = await Promise.all([
         apiFetch<StatusPayload>('/api/status'),
-        apiFetch<{ syncedGroups: SyncedGroup[]; deskJid?: string | null }>('/api/groups?synced=1'),
+        apiFetch<{ syncedGroups: SyncedGroup[] }>('/api/groups?synced=1'),
       ]);
       setStatus(st);
       setGroups(g.syncedGroups ?? []);
-      setDeskJid(g.deskJid ?? null);
       setAuthed(true);
     } catch (err) {
       if (err instanceof Error && err.message === 'UNAUTHORIZED') setAuthed(false);
@@ -373,7 +373,6 @@ export const App: React.FC = () => {
           {route.screen === 'groups' && (
             <GroupsPage
               groups={groups}
-              deskJid={deskJid}
               status={status}
               focusJid={route.focus}
               onOpenChat={(jid) => navigate({ screen: 'chat', group: jid })}

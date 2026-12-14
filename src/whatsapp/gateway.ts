@@ -32,12 +32,39 @@ export interface DisconnectInfo {
   at: string;
 }
 
+/**
+ * What the Owner sees: is WhatsApp really working, not just "connected"?
+ *  - working        connected and messages are arriving
+ *  - not_receiving  connected, but nothing has arrived for a long time (stuck) → Reconnect
+ *  - broken_link    your own messages can't be decrypted (link to your phone is broken) → Re-link
+ *  - reconnecting / disconnected / logged_out / qr_ready / connecting — as the status says
+ */
+export type ConnectionHealth = 'working' | 'not_receiving' | 'broken_link' | ConnectionStatus;
+
 export interface ConnectionInfo {
   status: ConnectionStatus;
+  health: ConnectionHealth;
   connectedSince: string | null;
   reconnectAttempts: number;
   nextRetryAt: string | null;
   lastDisconnect: DisconnectInfo | null;
+  /** When WhatsApp last delivered any message, in any chat. */
+  lastMessageAt: string | null;
+  /** First successful connect of this run (not reset by reconnects, so they can't hide a deaf link). */
+  watchingSince: string | null;
+  /** Your own messages we couldn't decrypt in the last 30 minutes. */
+  ownDecryptFailures: number;
+}
+
+/** Nothing at all for this long while "connected" (65 groups) means it is stuck, not quiet. */
+export const NOT_RECEIVING_AFTER_MS = 45 * 60_000;
+
+export function computeHealth(info: Omit<ConnectionInfo, 'health'>, now = Date.now()): ConnectionHealth {
+  if (info.status !== 'connected') return info.status;
+  if (info.ownDecryptFailures >= 3) return 'broken_link';
+  const since = info.lastMessageAt ?? info.watchingSince;
+  if (since && now - Date.parse(since) > NOT_RECEIVING_AFTER_MS) return 'not_receiving';
+  return 'working';
 }
 
 /** Human-readable meaning of Baileys/WhatsApp disconnect status codes. */
@@ -157,6 +184,10 @@ export interface WhatsAppTransport {
   getConnectionInfo?(): ConnectionInfo;
   start?(options?: { printTerminalQr?: boolean }): Promise<void>;
   stop?(): Promise<void>;
+  /** Drop the connection and connect again, keeping the login. */
+  reconnectNow?(): Promise<void>;
+  /** Forget this linked device (old login kept aside) and show a fresh QR code. */
+  relink?(): Promise<void>;
   getQrDataUrl(): string | null;
   getOwnJid(): string | null;
   getTargetGroupJid(): string;
@@ -201,12 +232,23 @@ export function normalizeJid(jid: string | null | undefined): string {
   return `${baseUser}@${domain}`.toLowerCase();
 }
 
+/**
+ * WhatsApp now often names people by a private id (`…@lid`) and gives the phone number separately.
+ * Prefer the phone-number id, so one person is one contact everywhere.
+ */
+export function preferPhoneJid(p: { id?: string | null; phoneNumber?: string | null; lid?: string | null }): string {
+  const id = p.id ?? '';
+  if (id.endsWith('@lid') && p.phoneNumber) return p.phoneNumber;
+  return id || p.phoneNumber || p.lid || '';
+}
+
 export function isGroupJid(jid: string): boolean {
   return jid.toLowerCase().endsWith('@g.us');
 }
 
 export function extractPhoneFromJid(jid: string): string | null {
   const norm = normalizeJid(jid);
+  if (norm.endsWith('@lid')) return null; // a private id, not a phone number
   const user = norm.split('@')[0] ?? '';
   const digits = user.replace(/\D/g, '');
   return digits.length >= 7 ? digits : null;
@@ -227,7 +269,7 @@ export function detectMentionOrReply(input: {
 
   if (!isMentioned && input.body) {
     const lower = input.body.toLowerCase();
-    const aliases = ['@bond', '@agentbond', ...(input.aliases ?? [])].map((a) =>
+    const aliases = (input.aliases ?? []).map((a) =>
       a.startsWith('@') ? a.toLowerCase() : `@${a.toLowerCase()}`
     );
     if (aliases.some((alias) => lower.includes(alias))) {
@@ -354,6 +396,12 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   /** Last time WhatsApp delivered anything at all (any chat) — to notice a connection that stopped receiving. */
   private lastInboundMs = Date.now();
   private stallTimer: NodeJS.Timeout | null = null;
+  /** When WhatsApp last handed us any message (any chat) — the "is it really receiving?" signal. */
+  private lastMessageAt: string | null = null;
+  private watchingSince: string | null = null;
+  /** Times (ms) of our own messages we couldn't decrypt in the last 30 min — the link to the phone is broken. */
+  private readonly ownDecryptFailures: number[] = [];
+  private otherDecryptFailures = 0;
   private caughtUp = 0;
   private caughtUpTimer: NodeJS.Timeout | null = null;
   private readonly rawMessageCache = new Map<string, WAMessage>();
@@ -384,13 +432,45 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
   }
 
   public getConnectionInfo(): ConnectionInfo {
-    return {
+    const cutoff = Date.now() - 30 * 60_000;
+    const info = {
       status: this.status,
       connectedSince: this.connectedSince,
       reconnectAttempts: this.reconnectAttempts,
       nextRetryAt: this.nextRetryAt,
       lastDisconnect: this.lastDisconnect,
+      lastMessageAt: this.lastMessageAt,
+      watchingSince: this.watchingSince,
+      ownDecryptFailures: this.ownDecryptFailures.filter((t) => t >= cutoff).length,
     };
+    return { ...info, health: computeHealth(info) };
+  }
+
+  /**
+   * Re-link (web app button): forget this linked device and show a fresh QR code. The old login is
+   * moved aside (data/auth.replaced-<time>), never deleted, so it can be put back.
+   */
+  public async relink(): Promise<void> {
+    await this.stop();
+    const authDir = path.join(this.config.dataDir, 'auth');
+    if (fs.existsSync(authDir)) {
+      fs.renameSync(authDir, path.join(this.config.dataDir, `auth.replaced-${new Date().toISOString().replace(/[:.]/g, '-')}`));
+    }
+    this.ownDecryptFailures.length = 0;
+    this.otherDecryptFailures = 0;
+    this.lastMessageAt = null;
+    this.watchingSince = null;
+    this.reconnectAttempts = 0;
+    this.cachedVersion = null;
+    await this.start(this.startOptions);
+  }
+
+  /** Reconnect now (web app button): drop the socket and start a fresh one, keeping the login. */
+  public async reconnectNow(): Promise<void> {
+    this.reconnectAttempts = 0;
+    this.teardownSocket();
+    this.clearReconnectTimer();
+    await this.start(this.startOptions);
   }
 
   public getQrDataUrl(): string | null {
@@ -568,6 +648,11 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       printQRInTerminal: false,
       markOnlineOnConnect: false,
       syncFullHistory: false,
+      // We keep our own message history. Waiting for WhatsApp's history + app-state sync before
+      // delivering messages is what left Bond "connected but deaf" when that sync failed.
+      shouldSyncHistoryMessage: () => false,
+      // Lets WhatsApp's automatic retry re-send a message we couldn't decrypt.
+      getMessage: async (key) => (key.id ? this.rawMessageCache.get(key.id)?.message ?? undefined : undefined),
     });
     this.sock = sock;
 
@@ -578,7 +663,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       if (!isCurrent()) return;
       const items: SyncedContactDirectoryItem[] = [];
       for (const c of contacts) {
-        const jid = normalizeJid(c.id);
+        const jid = normalizeJid(preferPhoneJid(c));
         if (!jid || isGroupJid(jid) || jid.endsWith('@broadcast')) continue;
         const name = (c.name || c.notify || extractPhoneFromJid(jid) || jid).trim();
         const item: SyncedContactDirectoryItem = {
@@ -600,7 +685,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
       const items: SyncedContactDirectoryItem[] = [];
       for (const c of updates) {
         if (!c.id) continue;
-        const jid = normalizeJid(c.id);
+        const jid = normalizeJid(preferPhoneJid(c));
         if (!jid || isGroupJid(jid)) continue;
         const prev = this.contactCache.get(jid);
         const name = (c.name || c.notify || prev?.displayName || extractPhoneFromJid(jid) || jid).trim();
@@ -626,7 +711,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         subject: g.subject || g.id,
         participantCount: g.participants?.length ?? 0,
         participants: (g.participants ?? []).map((p) => {
-          const pJid = normalizeJid(p.id);
+          const pJid = normalizeJid(preferPhoneJid(p));
           const cached = this.contactCache.get(pJid);
           return {
             jid: pJid,
@@ -668,6 +753,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         const user = sock.user as { id?: string; lid?: string } | undefined;
         this.ownJids = [user?.id, user?.lid].map(normalizeJid).filter(Boolean);
         this.connectedSince = new Date().toISOString();
+        this.watchingSince ??= this.connectedSince;
         this.clearReconnectTimer();
         this.setStatus('connected');
         // Only reset the backoff once the link has proven stable for a minute, so a
@@ -680,6 +766,15 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         this.stableTimer.unref();
         this.lastInboundMs = Date.now();
         this.startStallWatch();
+        // Safety net: if Baileys is still holding events 30s after connecting, release them.
+        setTimeout(() => {
+          if (!isCurrent() || this.status !== 'connected') return;
+          const ev = sock.ev as typeof sock.ev & { isBuffering?: () => boolean; flush?: () => boolean };
+          if (ev.isBuffering?.()) {
+            ev.flush?.();
+            this.emit('buffer_released');
+          }
+        }, 30_000).unref?.();
         // The orchestrator decides whether a full directory sync is actually needed.
         this.emit('connected', { ownJids: this.ownJids });
       }
@@ -695,6 +790,16 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     sock.ev.on('messages.upsert', async (event) => {
       if (!isCurrent()) return;
       this.lastInboundMs = Date.now();
+      this.lastMessageAt = new Date().toISOString();
+      for (const m of event.messages) {
+        // CIPHERTEXT stub = WhatsApp delivered it but we could not decrypt it.
+        if (m.messageStubType === 2) {
+          if (m.key.fromMe) this.ownDecryptFailures.push(Date.now());
+          else this.otherDecryptFailures++;
+        }
+      }
+      const cutoff = Date.now() - 30 * 60_000;
+      while (this.ownDecryptFailures.length && this.ownDecryptFailures[0] < cutoff) this.ownDecryptFailures.shift();
       // 'notify' = arrived live. 'append' = WhatsApp held it while we were offline (laptop asleep,
       // reconnect) and delivers it now — also our own sends echoing back. Recent held messages must
       // be answered too; our own echoes and old history must not.
@@ -871,7 +976,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
           subject: g.subject || groupJid,
           participantCount: g.participants?.length ?? 0,
           participants: (g.participants ?? []).map((p) => {
-            const pJid = normalizeJid(p.id);
+            const pJid = normalizeJid(preferPhoneJid(p));
             const phone = extractPhoneFromJid(pJid);
             return {
               jid: pJid,
@@ -924,7 +1029,7 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     for (const g of Object.values(rawGroups)) {
       const groupJid = normalizeJid(g.id);
       const participants = (g.participants ?? []).map((p) => {
-        const pJid = normalizeJid(p.id);
+        const pJid = normalizeJid(preferPhoneJid(p));
         const phone = extractPhoneFromJid(pJid);
         const existing = contactsMap.get(pJid);
         const displayName = existing?.displayName || phone || pJid.split('@')[0] || 'Member';
@@ -1136,14 +1241,15 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     const remoteJid = raw.key?.remoteJid;
     if (!waMessageId || !remoteJid || !raw.message) return null;
 
-    const content =
-      raw.message.ephemeralMessage?.message ??
-      raw.message.viewOnceMessage?.message ??
-      raw.message.documentWithCaptionMessage?.message ??
-      raw.message;
+    const content = normalizeMessageContent(raw.message);
+    if (!content) return null;
 
     const fromMe = Boolean(raw.key.fromMe);
-    const senderJid = normalizeJid(raw.key.participant || (fromMe ? this.getOwnJid() : remoteJid));
+    const key = raw.key as typeof raw.key & { participantAlt?: string | null; remoteJidAlt?: string | null };
+    // Prefer the phone-number form when WhatsApp names the sender by a private id (…@lid).
+    const participant = key.participant?.endsWith('@lid') && key.participantAlt ? key.participantAlt : key.participant;
+    const direct = remoteJid.endsWith('@lid') && key.remoteJidAlt ? key.remoteJidAlt : remoteJid;
+    const senderJid = normalizeJid(participant || (fromMe ? this.getOwnJid() : direct));
     const senderName = fromMe ? 'Owner' : raw.pushName || senderJid.split('@')[0] || 'Member';
     const timestampMs = Number(raw.messageTimestamp ?? Math.floor(Date.now() / 1000)) * 1000;
 

@@ -34,12 +34,10 @@ import {
   closeFollowUps,
   lastRun,
   listFollowUps,
-  listTrusted,
   readProactiveSettings,
   recentProactive,
   routineEnabled,
   ROUTINES,
-  setTrusted,
   writeProactiveSettings,
 } from '../agent/proactive.js';
 
@@ -312,12 +310,6 @@ export class ControlCenterServer {
   }
 
   /** The Bond Desk group, with a warning when someone else has joined it. */
-  /** A group plus who the agent answers there (the reply switch and `#bond` look-ups live in settings). */
-  private withReplyRules<T extends { jid: string }>(g: T): T & { autoReply: boolean; lookup: boolean } {
-    const rt = this.deps.orchestrator.runtimeState;
-    return { ...g, autoReply: rt.canAutoReplyInGroup(g.jid), lookup: rt.canLookupInGroup(g.jid) };
-  }
-
   private deskInfo(): { jid: string; subject: string; participantCount: number; warning: string | null } | null {
     const jid = this.deps.transport.getOwnerDeskJid?.() ?? null;
     if (!jid) return null;
@@ -614,7 +606,7 @@ export class ControlCenterServer {
         syncedAt: result.syncedAt,
         groupsSynced: result.groups.length,
         contactsSynced: result.contacts.length,
-        groups: this.deps.db.listSyncedGroups().map((g) => this.withReplyRules(g)),
+        groups: this.deps.db.listSyncedGroups(),
         contacts: this.deps.db.listSyncedContacts(),
       });
       return;
@@ -761,7 +753,7 @@ export class ControlCenterServer {
       // `?synced=1` skips the live WhatsApp query (slow with hundreds of groups); the UI uses it on every refresh.
       const liveGroups =
         url.searchParams.get('synced') === '1' ? [] : await this.deps.transport.listGroups().catch(() => []);
-      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced.map((g) => this.withReplyRules(g)), deskJid: this.deskInfo()?.jid ?? null });
+      sendJson(res, 200, { groups: liveGroups, syncedGroups: synced, deskJid: this.deskInfo()?.jid ?? null });
       return;
     }
 
@@ -793,23 +785,8 @@ export class ControlCenterServer {
         sendJson(res, 404, { error: 'Group not found' });
         return;
       }
-      // Who the agent answers here: everyone on its own (autoReply) and/or teammates' `#bond` look-ups.
-      const rt = this.deps.orchestrator.runtimeState;
-      if (typeof body['autoReply'] === 'boolean') {
-        const current = rt.getAutoReplyGroupJids() ?? this.deps.db.listSyncedGroups(true).map((g) => g.jid);
-        const next = new Set(current);
-        if (body['autoReply']) next.add(jid);
-        else next.delete(jid);
-        rt.setAutoReplyGroupJids([...next]);
-      }
-      if (typeof body['lookup'] === 'boolean') {
-        const next = new Set(rt.getLookupGroupJids());
-        if (body['lookup']) next.add(jid);
-        else next.delete(jid);
-        rt.setLookupGroupJids([...next]);
-      }
       this.deps.orchestrator.refreshTransportActiveGroups();
-      sendJson(res, 200, { ok: true, group: this.withReplyRules(updated) });
+      sendJson(res, 200, { ok: true, group: updated });
       return;
     }
 
@@ -1184,7 +1161,7 @@ export class ControlCenterServer {
       return;
     }
 
-    // ---- On its own: routines, follow-ups, trusted teammates
+    // ---- On its own: routines, follow-ups
     if (method === 'GET' && url.pathname === '/api/agent/proactive') {
       sendJson(res, 200, this.proactivePayload());
       return;
@@ -1239,32 +1216,6 @@ export class ControlCenterServer {
       const body = await readJsonBody(req);
       closeFollowUps(this.deps.db, [Number(body['id'])], 'cancelled');
       sendJson(res, 200, this.proactivePayload());
-      return;
-    }
-
-    if (method === 'GET' && url.pathname === '/api/agent/trusted') {
-      const trusted = listTrusted(this.deps.db);
-      const contacts = this.deps.db
-        .listSyncedContacts(2000)
-        .filter((c) => c.displayName || c.pushName)
-        .map((c) => ({ jid: c.jid, phone: c.phone, name: c.displayName || c.pushName || c.phone }));
-      sendJson(res, 200, { trusted, contacts });
-      return;
-    }
-
-    if (method === 'POST' && url.pathname === '/api/agent/trusted') {
-      const body = await readJsonBody(req);
-      const jid = String(body['jid'] ?? '');
-      const known = this.deps.db.listSyncedContacts(5000).find((c) => c.jid === jid);
-      const existing = listTrusted(this.deps.db).find((p) => p.jid === jid);
-      if (!known && !existing) {
-        sendJson(res, 404, { error: 'Unknown contact' });
-        return;
-      }
-      const name = known ? known.displayName || known.pushName || known.phone : existing!.name;
-      setTrusted(this.deps.db, { jid, name, phone: known?.phone ?? existing?.phone }, Boolean(body['trusted']));
-      this.deps.orchestrator.log('info', 'control', body['trusted'] ? `${name} is now a trusted teammate.` : `${name} is no longer trusted.`);
-      sendJson(res, 200, { trusted: listTrusted(this.deps.db) });
       return;
     }
 
@@ -1344,7 +1295,7 @@ export class ControlCenterServer {
       return;
     }
 
-    const waMatch = /^\/api\/whatsapp\/(connect|disconnect|relink)$/.exec(url.pathname);
+    const waMatch = /^\/api\/whatsapp\/(connect|disconnect|relink|reconnect)$/.exec(url.pathname);
     if (method === 'POST' && waMatch) {
       const t = this.deps.transport;
       if (!t.start || !t.stop) {
@@ -1352,6 +1303,20 @@ export class ControlCenterServer {
         return;
       }
       const action = waMatch[1];
+      if (action === 'reconnect' && t.reconnectNow) {
+        this.deps.db.setSetting('whatsapp_enabled', 'true');
+        this.deps.orchestrator.log('info', 'whatsapp', 'Reconnecting WhatsApp (from the web app).');
+        void t.reconnectNow().catch((err) => this.deps.orchestrator.log('error', 'whatsapp', `Could not reconnect: ${String(err)}`));
+        sendJson(res, 200, { ok: true, status: t.getStatus() });
+        return;
+      }
+      if (action === 'relink' && t.relink) {
+        this.deps.db.setSetting('whatsapp_enabled', 'true');
+        this.deps.orchestrator.log('warn', 'whatsapp', 'WhatsApp link reset — scan the new QR code. (The old login was kept aside in data/.)');
+        void t.relink().catch((err) => this.deps.orchestrator.log('error', 'whatsapp', `Could not start a new link: ${String(err)}`));
+        sendJson(res, 200, { ok: true, status: t.getStatus() });
+        return;
+      }
       if (action === 'disconnect') {
         this.deps.db.setSetting('whatsapp_enabled', 'false');
         await t.stop();

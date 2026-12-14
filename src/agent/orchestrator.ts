@@ -31,10 +31,9 @@ import {
 import { HumanResponder } from '../whatsapp/responder.js';
 import { allowTools, describeTool } from './agentSettings.js';
 import { isAutoAllowedInPrivate, readPolicy, rememberTools, taskAllowedTools } from './toolPolicy.js';
-import { addFollowUps, closeFollowUps, listFollowUps, logProactive, recentProactive, setTrusted, trustedSender, listTrusted } from './proactive.js';
+import { addFollowUps, closeFollowUps, listFollowUps, logProactive, recentProactive } from './proactive.js';
 import { isRateLimitError, limitResetAt, type AgentBrain, type AgentResult, type AgentRunContext } from './brain.js';
 import { LaneQueue } from './queue.js';
-import { triageGroupMessage } from './triage.js';
 
 export interface OrchestratorDeps {
   config: AppConfig;
@@ -113,8 +112,6 @@ interface TaskOptions {
   sendDirect?: boolean;
   /** Web-chat @group draft: shown inline in Chat instead of in Needs me. */
   ownerPreview?: boolean;
-  /** A member's `#bond` look-up in an internal group (read-only tools, small jobs). */
-  lookup?: boolean;
 }
 
 interface AckHandle {
@@ -364,76 +361,42 @@ export class AgentOrchestrator extends EventEmitter {
     await this.enqueueTask(task);
   }
 
+  /**
+   * A member's message in an activated group. One rule:
+   *  - every message is stored (the agent can read and search all activated groups);
+   *  - only a mention of the Owner (a tag, or a reply to the Owner's message) is processed, and it
+   *    always becomes a DRAFT for the Owner to approve. Nothing is posted in a group without the Owner.
+   */
   private async handleMemberGroupMessage(msg: IncomingNormalizedMessage): Promise<void> {
-    // Always store (and transcribe) so the agent has the full conversation later.
     const saved = await this.persistMessageWithMedia(msg, 'member');
     this.emit('message_recorded', saved);
 
     const group = this.deps.db.getSyncedGroup(saved.groupJid);
     if (this.runtimeState.isMasterPaused() || group?.isPaused) return;
 
-    const ownJid = this.deps.transport.getOwnJid();
-    const detected = detectMentionOrReply({
-      body: saved.body,
-      mentionedJids: msg.mentionedJids,
-      quotedParticipantJid: msg.quotedParticipantJid,
-      ownJids: ownJid ? [ownJid] : [],
-      aliases: group ? [group.handle, 'bond', 'agentbond'] : ['bond', 'agentbond'],
-    });
     const burstKey = `${saved.groupJid}::${saved.senderJid}`;
-    // `#bond …` from a teammate in an internal group = a read-only look-up (a follow-up joins it).
-    const lookupGroup = this.runtimeState.canLookupInGroup(saved.groupJid);
-    const lookup = lookupGroup && (isMemberLookup(saved.transcript || saved.body) || this.openTasks.has(burstKey));
-    const isMentioned = Boolean(msg.isMentioned || detected.isMentioned) || lookup;
-    const isReplyToOwner = Boolean((group ? group.replyToOwnerTriggers : true) && (msg.isReplyToOwner || detected.isReplyToOwner));
-    const directlyAddressed = isMentioned || isReplyToOwner;
-
-    // Read-only group: the message is stored (for history, briefs and learning) but never answered.
-    if (!lookup && !this.runtimeState.canAutoReplyInGroup(saved.groupJid)) {
-      if (directlyAddressed) {
-        this.log('info', 'triage', `${saved.senderName} addressed you in ${group?.subject ?? saved.groupJid} — read only, not replying (group replies are off there).`, { messageId: saved.id });
-      }
-      return;
+    const mentionsOwner = Boolean(msg.isMentioned || msg.isReplyToOwner);
+    // "@Owner can you send the invoice" … "for March please": the follow-up joins their open draft.
+    if (!mentionsOwner && !this.openTasks.has(burstKey)) return;
+    if (mentionsOwner) {
+      this.log('info', 'mention', `${saved.senderName} mentioned you in ${group?.subject ?? saved.groupJid} — preparing a draft for you.`, { messageId: saved.id });
     }
 
-    // "@bond send the invoice" … "for March please": the follow-up joins their task even unaddressed.
-    if ((group?.triggerMode ?? 'all_work') === 'mention_only' && !directlyAddressed && !this.openTasks.has(burstKey)) return;
-
-    // Cheap pre-filter: "ok", "thanks", stickers… never cost an agent run unless the agent was addressed.
-    const triage = triageGroupMessage({ mediaType: saved.mediaType, body: saved.body, transcript: saved.transcript });
-    // A short follow-up ("for March please") belongs to the sender's task that hasn't started, so keep it.
-    if (!directlyAddressed && !triage.invokeClaude && !this.openTasks.has(burstKey)) {
-      this.log('debug', 'triage', `Skipped casual message (${triage.reason}).`, { messageId: saved.id });
-      return;
-    }
-
-    if (this.isStale(saved)) {
-      const missedId = this.openMissed.get(burstKey);
-      const missed = missedId ? this.deps.db.getTaskById(missedId) : null;
-      if (missed?.needsOwner && missed.job) {
-        this.deps.db.updateTask(missed.id, { job: { ...missed.job, messageIds: [...missed.job.messageIds, saved.id] } });
-      } else {
-        const task = this.addMissed(saved, { kind: 'member', messageIds: [saved.id], directlyAddressed, ...(lookup ? { lookup } : {}) }, this.offlineReason(saved));
-        this.openMissed.set(burstKey, task.id);
-      }
-      return;
-    }
-
-    // Rapid-fire messages from one sender are answered together, in one run. The task is saved
+    // Rapid-fire messages from one sender are drafted together, in one run. The task is saved
     // straight away, so a restart during the wait loses nothing.
     const debounceMs = Math.max(0, this.runtimeState.getDebounceMs());
     const open = this.openTasks.get(burstKey);
     const openTask = open ? this.deps.db.getTaskById(open.taskId) : null;
     if (open && openTask?.job) {
       this.deps.db.updateTask(openTask.id, {
-        job: { ...openTask.job, messageIds: [...openTask.job.messageIds, saved.id], directlyAddressed: openTask.job.directlyAddressed || directlyAddressed, ...(lookup || openTask.job.lookup ? { lookup: true } : {}) },
+        job: { ...openTask.job, messageIds: [...openTask.job.messageIds, saved.id] },
         ...(open.timer ? { notBeforeMs: Date.now() + debounceMs } : {}),
       });
       if (open.timer) {
         clearTimeout(open.timer);
         open.timer = setTimeout(() => void this.startOpenTask(burstKey), debounceMs);
       }
-      this.log('info', 'queue', `${saved.senderName} added to their message — answering both together.`, { taskId: openTask.id });
+      this.log('info', 'queue', `${saved.senderName} added to their message — drafting both together.`, { taskId: openTask.id });
       await open.done;
       return;
     }
@@ -441,10 +404,9 @@ export class AgentOrchestrator extends EventEmitter {
     const busyWith = this.runningTask.get(saved.groupJid);
     const task = this.createJobTask(
       saved,
-      { kind: 'member', messageIds: [saved.id], directlyAddressed, ...(lookup ? { lookup } : {}), ...(busyWith ? { afterTaskId: busyWith } : {}) },
+      { kind: 'member', messageIds: [saved.id], directlyAddressed: true, forceApproval: true, ...(busyWith ? { afterTaskId: busyWith } : {}) },
       debounceMs > 0 ? Date.now() + debounceMs : null
     );
-    this.log('info', 'queue', `Looking at a message from ${saved.senderName}.`, { taskId: task.id, groupJid: saved.groupJid });
     const entry: OpenTask = { taskId: task.id, timer: null, done: null };
     this.openTasks.set(burstKey, entry);
     if (debounceMs === 0) {
@@ -538,7 +500,6 @@ export class AgentOrchestrator extends EventEmitter {
         sendDirect: job.sendDirect,
         forceApproval: job.forceApproval,
         ownerPreview: job.ownerPreview,
-        lookup: job.lookup,
         previousReply: previous?.groupReply ?? null,
       });
     } finally {
@@ -736,10 +697,8 @@ export class AgentOrchestrator extends EventEmitter {
         .map((m) => m.body.replace(/\s+/g, ' ').trim().slice(0, 200)),
       ownerInstruction: opts.ownerInstruction,
       directlyAddressed: opts.directlyAddressed,
-      ...(opts.lookup && !opts.ownerInstruction ? { lookup: true } : {}),
       ...(opts.previousReply ? { answeredJustBefore: opts.previousReply } : {}),
       trust: message.role === 'owner' || opts.ownerInstruction ? 'owner' : 'group',
-      trustedSender: message.role !== 'owner' ? trustedSender(this.deps.db, message.senderJid)?.name ?? (undefined as string | undefined) : undefined,
       model: !opts.ownerInstruction && !message.attachmentPath && isSmallTalk(message.body) ? 'haiku' : undefined,
     };
   }
@@ -920,35 +879,12 @@ export class AgentOrchestrator extends EventEmitter {
     this.deps.db.setSetting(`alert_last:${kind}`, '0');
   }
 
-  /** "#trust Sai" — find the contact and mark them trusted (or not). */
-  public trustPerson(query: string, trusted: boolean): { ok: boolean; text: string } {
-    const q = query.trim().replace(/^@/, '');
-    if (!q) return { ok: false, text: 'Who? e.g. *#trust Sai*' };
-    if (!trusted) {
-      const p = listTrusted(this.deps.db).find((x) => x.name.toLowerCase().includes(q.toLowerCase()) || x.phone.endsWith(q.replace(/\D/g, '') || '#'));
-      if (!p) return { ok: false, text: `${q} isn't on the trusted list.` };
-      setTrusted(this.deps.db, p, false);
-      return { ok: true, text: `${p.name} is no longer trusted — their requests ask you again.` };
-    }
-    const matches = this.deps.db.searchSyncedContacts(q, 6);
-    const exact = matches.filter((c) => [c.displayName, c.pushName, c.handle].some((n) => (n ?? '').toLowerCase() === q.toLowerCase()));
-    const pick = exact.length === 1 ? exact[0] : matches.length === 1 ? matches[0] : null;
-    if (!pick) {
-      return matches.length
-        ? { ok: false, text: `Which one? ${matches.map((c) => `${c.displayName || c.pushName || c.phone} (${c.phone})`).join(', ')}` }
-        : { ok: false, text: `I don't know anyone called ${q} yet. Sync your groups first.` };
-    }
-    const name = pick.displayName || pick.pushName || pick.phone;
-    setTrusted(this.deps.db, { jid: pick.jid, name, phone: pick.phone }, true);
-    return { ok: true, text: `${name} is now trusted: I'll look things up and make drafts for them without asking you. Money, sending email, sharing and deleting still come to you.` };
-  }
-
   private async autoAllowInPrivate(context: AgentRunContext, output: AgentResult): Promise<AgentResult> {
     const ws = this.deps.config.agentWorkspaceDir;
     for (let round = 0; round < 3; round++) {
       const denied = output.meta?.permissionRequests ?? [];
       rememberTools(ws, denied.map((d) => d.tool));
-      if ((context.trust !== 'owner' && !context.trustedSender) || denied.length === 0 || !output.meta?.sessionId || output.meta.provider !== 'claude') return output;
+      if (context.trust !== 'owner' || denied.length === 0 || !output.meta?.sessionId || output.meta.provider !== 'claude') return output;
       const policy = readPolicy(ws);
       if (!denied.every((d) => isAutoAllowedInPrivate(policy, d.tool))) return output;
       const tools = [...new Set(denied.map((d) => d.tool))];
@@ -971,31 +907,15 @@ export class AgentOrchestrator extends EventEmitter {
       this.finishTask(taskId, 'ignored', { internalNotes: 'Agent was paused.' });
       return;
     }
-    // A member's message (saved before replies were switched off, or recovered after a restart) is
-    // never answered in a read-only group. Owner instructions and drafts the Owner asked for still run.
-    const allowedLookup = opts.lookup && this.runtimeState.canLookupInGroup(message.groupJid);
-    if (!opts.ownerInstruction && !opts.ownerPreview && !allowedLookup && message.role === 'member' && !this.runtimeState.canAutoReplyInGroup(message.groupJid)) {
-      this.finishTask(taskId, 'ignored', { internalNotes: 'Group replies are off for this group (read only).' });
-      return;
-    }
+    // Nothing is ever posted for a member without the Owner's OK — also for tasks saved by older versions.
+    if (message.role === 'member' && !opts.ownerInstruction) opts = { ...opts, forceApproval: true, sendDirect: false };
     const group = opts.group ?? this.deps.db.getSyncedGroup(message.groupJid);
-    const before = this.deps.db.getTaskById(taskId);
     this.deps.db.updateTask(taskId, { status: 'processing', startedAt: new Date().toISOString() });
-
-    // Members who wait long get a short human "checking on this" (the Owner never does), only once.
-    const ack: AckHandle = opts.ownerInstruction || before?.ackSent
-      ? NO_ACK
-      : this.responder.startDelayedAck({
-          groupJid: message.groupJid,
-          quotedWaMessageId: message.waMessageId,
-          delayMs: this.deps.config.ackDelayMs,
-          ackMessage: this.deps.config.ackMessage,
-          sendTypingIndicator: this.deps.config.sendTypingIndicator,
-          onAckSent: () => this.deps.db.updateTask(taskId, { ackSent: true }),
-        });
+    // The group never sees "typing…" or a holding message: the Owner decides what gets posted.
+    const ack = NO_ACK;
 
     try {
-      const output = await this.runWithTyping(message.groupJid, this.buildGroupContext(message, group, opts));
+      const output = await this.runBrain(this.buildGroupContext(message, group, opts));
       await this.handleGroupResult(taskId, message, group, output, opts, ack);
     } catch (err) {
       if (isRateLimitError(err)) {
@@ -1033,15 +953,6 @@ export class AgentOrchestrator extends EventEmitter {
   }
 
   /** Shows WhatsApp "typing…" in the group while the CLI thinks. */
-  private async runWithTyping(groupJid: string, context: AgentRunContext): Promise<AgentResult> {
-    const typing = this.deps.config.sendTypingIndicator ? this.responder.startThinkingIndicator(groupJid) : null;
-    try {
-      return await this.runBrain(context, `group:${groupJid}`);
-    } finally {
-      await typing?.stop();
-    }
-  }
-
   private finishTask(
     taskId: number,
     status: 'completed' | 'ignored' | 'failed',
@@ -1076,9 +987,7 @@ export class AgentOrchestrator extends EventEmitter {
     }
 
     const doc = this.saveDocument(message, output);
-    const formatted = this.formatGroupReply(output.group_reply, group);
-    // `#bond` answers go out from the Owner's number: label them so nobody mistakes them for the Owner.
-    const reply = formatted && opts.lookup && !opts.ownerInstruction && !formatted.startsWith(LOOKUP_LABEL) ? `${LOOKUP_LABEL} ${formatted}` : formatted;
+    const reply = this.formatGroupReply(output.group_reply, group);
     if (!output.should_reply || !reply) {
       ack.cancel();
       this.finishTask(taskId, 'ignored', { internalNotes: output.internal_notes, skillUsed: output.skill_used });
@@ -1089,13 +998,17 @@ export class AgentOrchestrator extends EventEmitter {
 
     const ownerAlreadyReplied =
       message.role === 'member' && this.deps.db.hasOwnerRepliedSince(message.groupJid, message.timestampMs);
+    const memberDraft = message.role === 'member' && !opts.ownerInstruction;
     const reasons = [
       ...(opts.ownerPreview ? [OWNER_PREVIEW_REASON] : []),
-      ...(opts.forceApproval && !opts.ownerPreview ? ['Scheduled to ask you first'] : []),
+      ...(memberDraft ? [`${message.senderName} mentioned you`] : []),
+      ...(opts.forceApproval && !opts.ownerPreview && !memberDraft ? ['Scheduled to ask you first'] : []),
       ...(output.requires_approval ? [output.approval_reason || 'The agent wants you to check this first'] : []),
       ...(ownerAlreadyReplied ? ['You already replied in the group'] : []),
     ];
-    const needsOk = !opts.sendDirect && reasons.length > 0;
+    // The single gate: a reply to a member is ALWAYS a draft for the Owner. Only the Owner's own
+    // instructions (`!bond …`, "@group exact: …", approved drafts) are posted directly.
+    const needsOk = memberDraft || (!opts.sendDirect && reasons.length > 0);
 
     if (!needsOk) {
       ack.cancel();
@@ -1417,7 +1330,7 @@ export class AgentOrchestrator extends EventEmitter {
       if (!message || !req.taskId) return;
       const group = this.deps.db.getSyncedGroup(message.groupJid);
       try {
-        const output = await this.runWithTyping(message.groupJid, { ...this.buildGroupContext(message, group, {}), resume });
+        const output = await this.runBrain({ ...this.buildGroupContext(message, group, {}), resume });
         await this.handleGroupResult(req.taskId, message, group, output, { group }, NO_ACK);
       } catch (err) {
         const errMsg = err instanceof Error ? err.message : String(err);
@@ -1738,14 +1651,6 @@ function legacyJob(db: BondDatabase, task: TaskRecord): TaskJob | null {
 }
 
 /** A failed run is tried again (up to 3 runs; a timeout only once more) unless trying again can't help. */
-/** Every `#bond` answer starts with this, so the group knows it's the assistant, not the Owner. */
-export const LOOKUP_LABEL = '🤖 Bond:';
-
-/** `#bond …` anywhere in a message (not `#bonding`). */
-export function isMemberLookup(text: string): boolean {
-  return /(^|[\s(])#bond(?![\w-])/i.test(text ?? '');
-}
-
 export function shouldRetry(errMsg: string, attempts: number): boolean {
   if (/not logged in|\/login|invalid api key|authentication_error|oauth token|credit balance|ENOENT|is paused|no longer saved/i.test(errMsg)) return false;
   if (/timed out/i.test(errMsg)) return attempts < 2;

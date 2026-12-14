@@ -116,6 +116,7 @@ function setup(opts: { graceMs?: number; enabled?: boolean; batchWindowMs?: numb
     mediaType: 'text',
     timestampMs: Date.now() + n,
     quotedWaMessageId: null,
+    isMentioned: true, // a member tags the Owner → a draft for the Owner
   });
   /** The Owner typing in their own "Message yourself" chat. */
   const mine = (body: string, quoted: string | null = null): IncomingNormalizedMessage => ({
@@ -259,23 +260,18 @@ describe('permissions on WhatsApp', () => {
     await desk.handleIncoming(mine('always', notice.id));
     await settle();
     expect(calls[1].resume?.allowTools).toEqual(['mcp__claude_ai_Gmail__search_threads']);
-    expect(group.at(-1)).toBe('Yes — Acme sent it this morning.');
+    expect(group).toEqual([]); // the finished answer is a draft for the Owner, not posted
+    expect(db.listApprovals('pending')[0].draftReply).toBe('Yes — Acme sent it this morning.');
     expect(listAllowedTools(config.agentWorkspaceDir)).toContain('mcp__claude_ai_Gmail__search_threads');
     expect(db.listPermissionRequests('pending')).toHaveLength(0);
   });
 });
 
 describe('@bond in my self-chat', () => {
-  it('answers questions there, keeps them in the app chat, and ignores my own notes', async () => {
+  it('sends everything I type there to the agent — no # needed — and keeps it in the app chat', async () => {
     const { db, desk, self, outputs, calls, mine } = setup();
-    await desk.handleIncoming(mine('buy milk on the way home'));
-    await desk.handleIncoming(mine('2 eggs'));
-    await desk.handleIncoming(mine('@bonding is a word'));
-    expect(calls).toHaveLength(0);
-    expect(self).toHaveLength(0);
-
     outputs.push(out('You have 2 unpaid invoices: Acme and Figma.'));
-    const q = mine('@bond how many unpaid invoices do we have?');
+    const q = mine('how many unpaid invoices do we have?');
     await desk.handleIncoming(q);
     expect(calls[0].ownerChat?.question).toBe('how many unpaid invoices do we have?');
     expect(self.at(-1)).toMatchObject({ text: '🤖 You have 2 unpaid invoices: Acme and Figma.', quoted: q.waMessageId });
@@ -284,8 +280,9 @@ describe('@bond in my self-chat', () => {
       ['agent', 'whatsapp'],
     ]);
 
-    await desk.handleIncoming(mine('@bond'));
-    expect(self.at(-1)?.text).toContain('Agent Bond on WhatsApp');
+    outputs.push(out('Noted.'));
+    await desk.handleIncoming(mine('@bond remember Acme pays late')); // an old-habit @bond still works
+    expect(calls[1].ownerChat?.question).toBe('remember Acme pays late');
   });
 
   it('asks permission right away and brings the answer back to WhatsApp', async () => {
@@ -313,9 +310,10 @@ describe('@bond in my self-chat', () => {
     expect(calls[1].resume?.sessionId).toBe('s8');
     expect(db.listPermissionRequests('pending')).toHaveLength(0);
     expect(self.at(-1)?.text).toBe('🤖 Saved “Invoice INV-001” in Drive.');
-    // Nothing waiting any more: "@bond yes" is a normal question again; a bare "yes" is my own note.
+    // Nothing waiting any more: "yes" is just a message to the agent again.
+    outputs.push(out('👍'));
     await desk.handleIncoming(mine('yes'));
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(3);
   });
 
   it('"# question" talks to the agent, "#12 ok" stays a code, and swipe-replying to an answer asks a follow-up', async () => {

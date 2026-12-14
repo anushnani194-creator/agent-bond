@@ -172,6 +172,7 @@ function setup() {
     mediaType: 'text',
     timestampMs: Date.now() + n,
     quotedWaMessageId: null,
+    isMentioned: true, // a member tags the Owner → a draft for the Owner
   });
   const tap = async (pollId: string, option: string) => {
     vote.splice(0, vote.length, option);

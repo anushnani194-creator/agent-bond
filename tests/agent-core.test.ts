@@ -212,52 +212,53 @@ describe('workspace shared by both CLIs', () => {
 });
 
 describe('group replies', () => {
-  it('replies directly, holds replies the agent wants checked, and sends them once approved (with edits)', async () => {
+  it('turns a mention of the Owner into a draft, posts nothing on its own, and posts it once approved (with edits)', async () => {
     const { db, orch, sent, outputs, memberMsg } = setup();
 
     outputs.push(reply('Invoice logged ✅'));
-    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('Please log the Figma invoice for March'));
-    expect(sent).toEqual([{ jid: GROUP, text: 'Invoice logged ✅' }]);
+    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@Owner please log the Figma invoice for March', { isMentioned: true }));
+    expect(sent).toEqual([]); // never posted without the Owner
+    const [first] = db.listApprovals('pending');
+    expect(first.draftReply).toBe('Invoice logged ✅');
+    expect(JSON.parse(first.reasonsJson)).toEqual(['Rahul mentioned you']);
 
     outputs.push(reply('Paying ₹80,000 to Acme today.', { requires_approval: true, approval_reason: 'Payment commitment' }));
-    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('Can we pay the Acme invoice of 80000 today?'));
-    expect(sent[1].text).toMatch(/checking on this/); // members hear back while the Owner looks
-    expect(sent).toHaveLength(2);
-    const [pending] = db.listApprovals('pending');
-    expect(JSON.parse(pending.reasonsJson)).toEqual(['Payment commitment']);
+    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('Can we pay the Acme invoice of 80000 today?', { isReplyToOwner: true }));
+    expect(sent).toEqual([]);
+    const second = db.listApprovals('pending').find((a) => a.id !== first.id)!;
+    expect(JSON.parse(second.reasonsJson)).toEqual(['Rahul mentioned you', 'Payment commitment']);
 
-    await orch.resolveApproval(pending.id, 'approve_send', { editedReply: 'Paying Acme tomorrow.' });
-    expect(sent[2]).toEqual({ jid: GROUP, text: 'Paying Acme tomorrow.' });
+    await orch.resolveApproval(second.id, 'approve_send', { editedReply: 'Paying Acme tomorrow.' });
+    expect(sent).toEqual([{ jid: GROUP, text: 'Paying Acme tomorrow.' }]);
   });
 
-  it('stays quiet for casual chatter, unmentioned messages in mention-only groups, and while paused', async () => {
+  it('saves every message but only drafts when the Owner is tagged or replied to — and not while paused', async () => {
     const { db, runtime, orch, sent, calls, outputs, memberMsg } = setup();
     await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('ok 👍'));
-    expect(calls).toHaveLength(0);
-
-    db.updateGroupConfig(GROUP, { triggerMode: 'mention_only' });
     await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('Who has the March bank statement?'));
+    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@bond hi')); // typing "@bond" is not a tag of the Owner
     expect(calls).toHaveLength(0);
 
     outputs.push(reply('Hey! 👋'));
-    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@bond hi', { isMentioned: true }));
+    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@Owner hi', { isMentioned: true }));
     expect(calls[0].directlyAddressed).toBe(true);
-    expect(sent.at(-1)?.text).toBe('Hey! 👋');
+    expect(db.listApprovals('pending')[0].draftReply).toBe('Hey! 👋');
+    expect(sent).toEqual([]);
 
     runtime.setMasterPaused(true);
-    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@bond are you there?', { isMentioned: true }));
+    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@Owner are you there?', { isMentioned: true }));
     expect(calls).toHaveLength(1);
-    expect(db.getRecentMessages(GROUP, 10).length).toBeGreaterThanOrEqual(4); // still remembered
+    expect(db.getRecentMessages(GROUP, 10).length).toBeGreaterThanOrEqual(5); // all still saved
   });
 
-  it('bundles rapid messages from one sender into one agent run', async () => {
+  it('bundles a mention and the same sender\'s quick follow-up into one draft', async () => {
     const { orch, calls, outputs, memberMsg } = setup({ debounce: 5000 });
     outputs.push(reply('On it'));
-    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('Need the invoice'));
+    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@Owner need the invoice', { isMentioned: true }));
     await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('for March please'));
     await orch.flushAllBursts();
     expect(calls).toHaveLength(1);
-    expect(calls[0].message.body).toBe('Need the invoice\nfor March please');
+    expect(calls[0].message.body).toBe('@Owner need the invoice\nfor March please');
   });
 });
 
@@ -269,10 +270,10 @@ describe('CLI permission requests → Needs me → resume', () => {
         meta: { provider: 'claude', sessionId: 'sess-42', permissionRequests: [{ tool: 'mcp__claude_ai_Gmail__create_draft', input: { q: 'Acme' } }] },
       })
     );
-    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('Did Acme email the contract yet?'));
+    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@Owner did Acme email the contract yet?', { isMentioned: true }));
 
-    // The "couldn't" answer is never sent — only the holding message while the Owner decides.
-    expect(sent.map((m) => m.text)).toEqual([expect.stringMatching(/checking on this/)]);
+    // The "couldn't" answer is never sent — and nothing else is posted while the Owner decides.
+    expect(sent).toEqual([]);
     const [req] = db.listPermissionRequests('pending');
     expect(req).toMatchObject({ provider: 'claude', sessionId: 'sess-42', origin: 'group', groupJid: GROUP });
 
@@ -280,7 +281,8 @@ describe('CLI permission requests → Needs me → resume', () => {
     await orch.resolvePermission(req.id, 'allow_always');
 
     expect(calls[1].resume).toMatchObject({ provider: 'claude', sessionId: 'sess-42', allowTools: ['mcp__claude_ai_Gmail__create_draft'] });
-    expect(sent.at(-1)).toEqual({ jid: GROUP, text: 'Yes — Acme sent it this morning.' });
+    expect(sent).toEqual([]); // the finished answer is a draft for the Owner
+    expect(db.listApprovals('pending')[0].draftReply).toBe('Yes — Acme sent it this morning.');
     expect(listAllowedTools(config.agentWorkspaceDir)).toContain('mcp__claude_ai_Gmail__create_draft');
     expect(db.getPermissionRequest(req.id)?.status).toBe('allowed');
     await expect(orch.resolvePermission(req.id, 'deny')).rejects.toThrow(/already answered/);
@@ -289,7 +291,7 @@ describe('CLI permission requests → Needs me → resume', () => {
   it('continues without the tool when the Owner declines', async () => {
     const { config, db, orch, calls, outputs, memberMsg } = setup();
     outputs.push(reply(null, { meta: { provider: 'claude', sessionId: 's1', permissionRequests: [{ tool: 'Write', input: { file_path: 'x' } }] } }));
-    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('Please save this vendor in memory'));
+    await orch.handleRoutedMessage({ kind: 'member_group_message' }, memberMsg('@Owner please save this vendor in memory', { isMentioned: true }));
     const [req] = db.listPermissionRequests('pending');
     outputs.push(reply('The Owner will update that.'));
     await orch.resolvePermission(req.id, 'deny');

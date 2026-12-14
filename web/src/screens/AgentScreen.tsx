@@ -98,13 +98,21 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
     setBusy(null);
   }
 
-  async function whatsapp(action: 'connect' | 'disconnect' | 'relink') {
-    if (action === 'relink' && !window.confirm('Unlink this WhatsApp number and show a new QR code? You will need your phone to scan it.')) return;
+  async function whatsapp(action: 'connect' | 'disconnect' | 'relink' | 'reconnect') {
+    if (
+      action === 'relink' &&
+      !window.confirm(
+        'Start a fresh link? A new QR code appears here; scan it with WhatsApp → Linked devices → Link a device.\n\nFirst remove the old “Agent Bond” entry from Linked devices on your phone. Your groups, settings and memory are kept.'
+      )
+    )
+      return;
     if (action === 'disconnect' && !window.confirm('Switch WhatsApp off? The agent will stop reading and replying until you switch it back on.')) return;
     setBusy('wa');
     try {
       await apiFetch(`/api/whatsapp/${action}`, { method: 'POST' });
-      onToast(action === 'disconnect' ? 'WhatsApp switched off' : action === 'relink' ? 'Scan the new QR code' : 'Connecting to WhatsApp…');
+      onToast(
+        action === 'disconnect' ? 'WhatsApp switched off' : action === 'relink' ? 'Scan the new QR code' : action === 'reconnect' ? 'Reconnecting…' : 'Connecting to WhatsApp…'
+      );
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Failed');
     }
@@ -117,38 +125,11 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
     setBusy('wa');
     try {
       await apiFetch('/api/whatsapp/test-ask', { method: 'POST' });
-      onToast(`Sent — check ${data?.desk ? `your “${data.desk.subject}” group` : 'your WhatsApp “Message yourself” chat'}. Did your phone ping?`);
+      onToast('Sent — check your WhatsApp “Message yourself” chat. Did your phone ping?');
     } catch (err) {
       onToast(err instanceof Error ? err.message : 'Could not send');
     }
     setBusy(null);
-  }
-
-  async function setDesk(jid: string | null) {
-    if (jid === null && !window.confirm('Stop using the Bond Desk? You will talk to Bond with # in your “Message yourself” chat again.')) return;
-    setBusy('desk');
-    try {
-      await apiFetch('/api/whatsapp/desk', { method: 'POST', body: { jid } });
-      onToast(jid ? 'Bond Desk set — just type there, no # needed' : 'Bond Desk off');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not change the Bond Desk');
-    }
-    setBusy(null);
-    await load();
-    onChanged();
-  }
-
-  async function createDesk() {
-    setBusy('desk');
-    try {
-      await apiFetch('/api/whatsapp/desk/create', { method: 'POST', body: { subject: 'Bond Desk' } });
-      onToast('Created “Bond Desk” on WhatsApp — open it on your phone and tap 👍 in the test poll');
-    } catch (err) {
-      onToast(err instanceof Error ? err.message : 'Could not create the group');
-    }
-    setBusy(null);
-    await load();
-    onChanged();
   }
 
   async function saveInstructions() {
@@ -227,7 +208,11 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
   const waTone: { tone: 'ok' | 'warn' | 'bad' | 'off'; label: string } = !wa.enabled
     ? { tone: 'off', label: 'Switched off' }
     : wa.status === 'connected'
-      ? { tone: 'ok', label: 'Connected' }
+      ? wa.connection?.health === 'broken_link'
+        ? { tone: 'bad', label: "Connected, but it can't read your messages" }
+        : wa.connection?.health === 'not_receiving'
+          ? { tone: 'warn', label: 'Connected, but nothing is arriving' }
+          : { tone: 'ok', label: 'Working — receiving messages' }
       : wa.status === 'qr_ready'
         ? { tone: 'warn', label: 'Waiting for QR scan' }
         : wa.status === 'logged_out'
@@ -339,6 +324,24 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
                 : ''}
               {wa.connection?.lastDisconnect && wa.status !== 'connected' ? ` · last drop: ${wa.connection.lastDisconnect.reason}` : ''}
             </p>
+            {wa.enabled && wa.status === 'connected' && (
+              <p className="m-0 text-[13px] text-zinc-600">
+                {wa.connection?.lastMessageAt ? `Last message received ${timeAgo(toMs(wa.connection.lastMessageAt))}` : 'No message received yet since it started'}
+              </p>
+            )}
+            {wa.connection?.health === 'not_receiving' && (
+              <p role="alert" className="m-0 rounded-lg bg-amber-50 px-3 py-2 text-[13px] text-amber-900">
+                Nothing has arrived for a long time. Tap <b>Reconnect</b>. If it stays like this, tap <b>Re-link</b>.
+              </p>
+            )}
+            {wa.connection?.health === 'broken_link' && (
+              <p role="alert" className="m-0 rounded-lg bg-rose-50 px-3 py-2 text-[13px] text-rose-900">
+                Your own messages can't be decrypted, so the agent can't read your questions or approvals. Tap <b>Re-link</b> and scan the new QR code.
+              </p>
+            )}
+            {wa.enabled && (wa.status === 'disconnected' || wa.status === 'reconnecting') && wa.connection?.nextRetryAt && (
+              <p className="m-0 text-[13px] text-zinc-600">Next automatic try {timeAgo(toMs(wa.connection.nextRetryAt)).replace(' ago', '')}.</p>
+            )}
             {wa.enabled && wa.qrDataUrl && wa.status === 'qr_ready' && (
               <div className="flex items-center gap-4 rounded-xl bg-stone-50 p-3">
                 <img src={wa.qrDataUrl} alt="WhatsApp link QR code" className="h-36 w-36 rounded-lg bg-white p-1" />
@@ -348,35 +351,14 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
               </div>
             )}
             {data.whatsappAsk.available && (
-              <DeskPicker
-                desk={data.desk}
-                candidates={data.deskCandidates ?? []}
-                connected={wa.status === 'connected'}
-                busy={busy === 'desk' || busy === 'wa'}
-                onUse={(jid) => void setDesk(jid)}
-                onCreate={() => void createDesk()}
-                onTest={() => void sendTest()}
-              />
-            )}
-            {data.whatsappAsk.available && (
               <div className="flex flex-col gap-2.5 border-t border-stone-100 pt-3">
                 <div className="flex items-start gap-3">
                   <div className="flex-1">
                     <div className="text-sm font-medium">Ask me on WhatsApp when I'm away</div>
                     <div className="text-[12px] text-zinc-500">
-                      {data.desk ? (
-                        <>
-                          Replies and permissions that need you go to your Bond Desk group <b>“{data.desk.subject}”</b>. Just type there —
-                          no # needed. Your “Message yourself” chat stays a private notepad I never read.
-                        </>
-                      ) : (
-                        <>
-                          Replies and permissions that need you go to your “Message yourself” chat. Answer there with <b>ok</b> /{' '}
-                          <b>no</b>, or start a message with <b>#</b> to ask me something. Prefer no #? Choose a Bond Desk above.
-                        </>
-                      )}
+                      Drafts for your approval, questions and alerts come to your <b>“Message yourself”</b> chat. Type there to talk to
+                      the agent — no # needed. Approve a draft with <b>ok</b>, change it with <b>edit …</b>, or say <b>no</b>.
                     </div>
-                    {data.desk?.warning && <div className="mt-1 text-[12px] font-medium text-amber-700">⚠️ {data.desk.warning}</div>}
                   </div>
                   <Switch
                     label="Ask me on WhatsApp"
@@ -421,8 +403,11 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
                   <Send className="h-4 w-4" aria-hidden="true" /> Send a test
                 </Button>
               )}
+              <Button disabled={busy === 'wa' || !wa.enabled} onClick={() => void whatsapp('reconnect')}>
+                <RefreshCw className="h-4 w-4" aria-hidden="true" /> Reconnect
+              </Button>
               <Button disabled={busy === 'wa'} onClick={() => void whatsapp('relink')}>
-                <RefreshCw className="h-4 w-4" aria-hidden="true" /> Link a different phone
+                <Smartphone className="h-4 w-4" aria-hidden="true" /> Re-link (new QR code)
               </Button>
             </div>
           </Card>
@@ -544,7 +529,7 @@ export const AgentScreen: React.FC<Props> = ({ refreshKey, onToast, onChanged })
             <ul className="m-0 -mt-1 flex list-none flex-col gap-2 p-0 text-[13px] text-zinc-700">
               <li>
                 <b className="font-semibold">Looking things up, drafts and edits</b> — just done in your private chats (here,
-                your Bond Desk on WhatsApp, schedules). In groups everything asks you, so members can’t pull your inbox into the chat.
+                your “Message yourself” chat on WhatsApp, schedules). In groups nothing is posted without your OK.
               </li>
               <li className="text-rose-800">
                 <b className="font-semibold">Money, sending, sharing, deleting</b> — asked every single time. Stripe changes, sending
@@ -699,88 +684,6 @@ const CodexModel: React.FC<{ value: string; disabled: boolean; onSave: (model: s
         </Button>
       </div>
     </form>
-  );
-};
-
-/** Where Bond talks to you on WhatsApp: a Bond Desk group (no # needed) or the self-chat. */
-const DeskPicker: React.FC<{
-  desk: AgentOverview['desk'];
-  candidates: AgentOverview['deskCandidates'];
-  connected: boolean;
-  busy: boolean;
-  onUse: (jid: string | null) => void;
-  onCreate: () => void;
-  onTest: () => void;
-}> = ({ desk, candidates, connected, busy, onUse, onCreate, onTest }) => {
-  const [pick, setPick] = useState('');
-  useEffect(() => {
-    if (!candidates.some((c) => c.jid === pick)) setPick(candidates[0]?.jid ?? '');
-  }, [candidates, pick]);
-
-  if (desk) {
-    return (
-      <div className="flex flex-col gap-2 rounded-xl border border-teal-200 bg-teal-50/60 px-3 py-2.5">
-        <div className="text-sm">
-          <span className="font-medium">Bond Desk:</span> <b>“{desk.subject}”</b>
-        </div>
-        <div className="text-[12px] text-zinc-600">
-          Everything you send in this group goes to Bond — no # needed. Questions come with tap-to-answer buttons (allow once, finish the
-          whole job, always allow, no). Remembered until you change it.
-        </div>
-        {desk.warning && <div className="text-[12px] font-medium text-amber-700">⚠️ {desk.warning}</div>}
-        <div className="flex flex-wrap gap-2">
-          <Button disabled={busy || !connected} onClick={onTest}>
-            <Send className="h-4 w-4" aria-hidden="true" /> Send a test with buttons
-          </Button>
-          <Button variant="ghost" disabled={busy} onClick={() => onUse(null)}>
-            Stop using
-          </Button>
-        </div>
-      </div>
-    );
-  }
-
-  return (
-    <div className="flex flex-col gap-2 rounded-xl border border-stone-200 bg-stone-50 px-3 py-2.5">
-      <div className="text-sm font-medium">Talk to Bond without typing #</div>
-      <div className="text-[12px] text-zinc-600">
-        Use a WhatsApp group with only you in it as your <b>Bond Desk</b>. Everything you send there goes to Bond, and your “Message
-        yourself” chat stays a private notepad.
-      </div>
-      {candidates.length > 0 ? (
-        <div className="flex flex-wrap items-center gap-2">
-          <label htmlFor="desk-pick" className="sr-only">
-            Bond Desk group
-          </label>
-          <select
-            id="desk-pick"
-            value={pick}
-            onChange={(e) => setPick(e.target.value)}
-            className="h-9 min-w-0 max-w-full rounded-lg border border-stone-300 bg-white px-2 text-[13px] outline-none focus:border-teal-700"
-          >
-            {candidates.map((c) => (
-              <option key={c.jid} value={c.jid}>
-                {c.subject}
-              </option>
-            ))}
-          </select>
-          <Button variant="primary" disabled={busy || !pick} onClick={() => onUse(pick)}>
-            Use as Bond Desk
-          </Button>
-        </div>
-      ) : (
-        <div className="text-[12px] text-zinc-500">No group with only you in it yet.</div>
-      )}
-      <div className="flex flex-wrap items-center gap-2">
-        <Button disabled={busy || !connected} onClick={onCreate}>
-          {busy ? <Loader2 className="h-4 w-4 animate-spin" aria-hidden="true" /> : <Sparkles className="h-4 w-4" aria-hidden="true" />} Create
-          “Bond Desk” for me
-        </Button>
-        <span className="text-[12px] text-zinc-500">
-          Or on your phone: New group → add any contact → create → remove them. Then refresh the Groups page.
-        </span>
-      </div>
-    </div>
   );
 };
 

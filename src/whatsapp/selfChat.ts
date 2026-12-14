@@ -1,6 +1,6 @@
 import { describeTool } from '../agent/agentSettings.js';
 import { ALWAYS_ASK, classifyTool, RISK_LABELS } from '../agent/toolPolicy.js';
-import { closeFollowUps, listFollowUps, listTrusted, readProactiveSettings, writeProactiveSettings } from '../agent/proactive.js';
+import { closeFollowUps, listFollowUps, readProactiveSettings, writeProactiveSettings } from '../agent/proactive.js';
 import type { ProactiveEngine } from '../agent/proactiveEngine.js';
 import { OWNER_PREVIEW_REASON, type AgentOrchestrator, type OwnerAttachment, type OwnerCommandResult, type PermissionDecision } from '../agent/orchestrator.js';
 import type { RuntimeControlPlane } from '../control/runtimeState.js';
@@ -77,7 +77,7 @@ const POLL_WORDS: Record<string, string> = {
 };
 /** Quick controls run straight away (never merged with a question). */
 const COMMAND_RE =
-  /^(stop|pause|resume|start|unpause|go on|status\??|reminders\??|follow[- ]?ups\??|todo\??|(forget|drop|cancel)\s+#?\d+|brief|morning brief|briefing|mute|quiet|shh+|unmute|loud|wake up|(un)?trust\s+.+|trusted\??|help|\?)[.!]*$/i;
+  /^(stop|pause|resume|start|unpause|go on|status\??|reminders\??|follow[- ]?ups\??|todo\??|(forget|drop|cancel)\s+#?\d+|brief|morning brief|briefing|mute|quiet|shh+|unmute|loud|wake up|help|\?)[.!]*$/i;
 const YES_EMOJI = /^(👍|✅|🙏|❤️|❤|👌|💯)/u;
 const NO_EMOJI = /^(👎|❌|🚫|✋)/u;
 /** A bare answer ("yes", "@bond yes", "ok") — meant for the question the agent just asked, not a new question. */
@@ -349,71 +349,15 @@ export class SelfChatDesk {
 
   public async handleIncoming(msg: IncomingNormalizedMessage, opts: { desk?: boolean } = {}): Promise<void> {
     if (this.alreadyHandled(msg.waMessageId)) return;
-    if (opts.desk) return this.handleDesk(msg);
-    const text = msg.body.trim();
-    if (!text) return;
-
-    // "# question" (or "@bond question") talks to the agent. "#12 ok" stays an answer code.
-    const ask = /^(?:@bond\b|#(?!\d))[\s:,]*([\s\S]*)$/i.exec(text);
-
-    // "yes" / "@bond yes" right after the agent asked something answers THAT question —
-    // it must never start a new conversation (which would just ask for permission again).
-    const words = (ask ? ask[1] : text).trim();
-    if (!msg.quotedWaMessageId && (SHORT_ANSWER.test(words) || (ask && /^edit\b/i.test(words)))) {
-      const open = this.recentOpenNotices(ask ? 2 * 60 * 60_000 : 30 * 60_000);
-      if (open.length === 1) {
-        this.lastWhatsAppActivityMs = Date.now();
-        await this.act(open[0], words, msg);
-        return;
-      }
-      if (open.length > 1) {
-        this.lastWhatsAppActivityMs = Date.now();
-        await this.reply(msg, `${open.length} things are waiting — which one? Reply with its number, e.g. *${open[0].id} ${words.toLowerCase()}*, or swipe-reply to it.\n${open.map((n) => `• #${n.id} ${this.oneLine(n)}`).join('\n')}`);
-        return;
-      }
-    }
-
-    if (ask) {
-      this.lastWhatsAppActivityMs = Date.now();
-      await this.queueAsk(ask[1].trim(), msg);
-      return;
-    }
-
-    const code = /^#?(\d{1,6})(?:\s+([\s\S]*))?$/.exec(text);
-    if (code && (!code[2] || ACTION_START.test(code[2].trim()))) {
-      const notice = this.deps.db.getSelfChatNotice(Number(code[1]));
-      if (notice?.waMessageId) {
-        this.lastWhatsAppActivityMs = Date.now();
-        await this.act(notice, (code[2] ?? '').trim(), msg);
-        return;
-      }
-    }
-
-    if (msg.quotedWaMessageId) {
-      const notices = this.deps.db.listSelfChatNoticesByWaId(msg.quotedWaMessageId);
-      if (notices.length === 1) {
-        this.lastWhatsAppActivityMs = Date.now();
-        await this.act(notices[0], text, msg);
-        return;
-      }
-      if (notices.length > 1) {
-        this.lastWhatsAppActivityMs = Date.now();
-        await this.reply(msg, `Which one? Reply with its number, e.g. *${notices[0].id} ok*.`);
-        return;
-      }
-      // Swipe-reply to one of my answers = a follow-up question, no prefix needed.
-      if (this.agentMessageIds.has(msg.quotedWaMessageId)) {
-        this.lastWhatsAppActivityMs = Date.now();
-        await this.queueAsk(text, msg);
-        return;
-      }
-    }
-    // Anything else is the Owner's own note — never read, never stored.
+    // One simple channel: everything the Owner types in "Message yourself" (or a Desk group) is for
+    // the agent — no # needed. Short answers and numbers answer waiting drafts.
+    void opts;
+    return this.handleDesk(msg);
   }
 
   /**
-   * The Bond Desk group: everything the Owner sends there is for the agent — no prefix. A leading
-   * `#` or `@bond` (old habit) is dropped. Answers to numbered questions work as in the self-chat.
+   * The Owner's private channel: everything sent there is for the agent — no prefix. A leading
+   * `#` or `@bond` (old habit) is dropped. Short answers and numbers answer waiting drafts.
    */
   private async handleDesk(msg: IncomingNormalizedMessage): Promise<void> {
     const text = msg.body.trim().replace(/^(?:@bond\b|#(?!\d))[\s:,]*/i, '').trim();
@@ -448,8 +392,9 @@ export class SelfChatDesk {
   }
 
   /** True when the Owner talks to the agent in a Bond Desk group (no prefix needed). */
+  /** The Owner's channel never needs a `#` prefix any more (kept for the help/command wording). */
   private deskOn(): boolean {
-    return Boolean(this.deps.transport.getOwnerDeskJid?.());
+    return true;
   }
 
   /** How a quick command is written for the Owner: `*stop*` in the Desk, `*#stop*` in the self-chat. */
@@ -858,7 +803,7 @@ export class SelfChatDesk {
     return 'is still waiting';
   }
 
-  /** Quick controls: #stop, #resume, #status, #brief, #reminders, #mute, #unmute, #trust Sai, #untrust Sai. */
+  /** Quick controls: #stop, #resume, #status, #brief, #reminders, #mute, #unmute. */
   private async command(text: string, msg: IncomingNormalizedMessage): Promise<boolean> {
     const db = this.deps.db;
     const o = this.deps.orchestrator;
@@ -916,16 +861,6 @@ export class SelfChatDesk {
       await this.reply(msg, '🔔 Back to keeping you posted.');
       return true;
     }
-    if ((m = /^(un)?trust\s+(.+)$/i.exec(t))) {
-      const r = o.trustPerson(m[2], !m[1]);
-      await this.reply(msg, r.text);
-      return true;
-    }
-    if (/^trusted\??$/i.test(t)) {
-      const people = listTrusted(db);
-      await this.reply(msg, people.length ? `Trusted: ${people.map((p) => p.name).join(', ')}` : `Nobody is on the trusted list. Add someone with ${this.cmd('trust Name')}.`);
-      return true;
-    }
     return false;
   }
 
@@ -959,7 +894,7 @@ export class SelfChatDesk {
       desk ? '• *@group* + what to say — I draft it for your OK' : '• *# @group* + what to say — I draft it for your OK',
       '• Reply *ok / no / edit …* or *yes / always / no* to my numbered messages',
       `• ${this.cmd('brief')} your brief now · ${this.cmd('reminders')} what I’m watching · ${this.cmd('status')}`,
-      `• ${this.cmd('trust Sai')} lets a teammate get look-ups/drafts without you · ${this.cmd('mute')} / ${this.cmd('unmute')} · ${this.cmd('stop')} / ${this.cmd('resume')}`,
+      `• ${this.cmd('mute')} / ${this.cmd('unmute')} · ${this.cmd('stop')} / ${this.cmd('resume')}`,
       pending.length ? `\nWaiting for you: ${pending.map((n) => `#${n.id}`).join(', ')}` : '\nNothing is waiting for you.',
     ].join('\n');
   }

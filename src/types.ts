@@ -262,8 +262,6 @@ export interface TaskJob {
   sendDirect?: boolean;
   forceApproval?: boolean;
   ownerPreview?: boolean;
-  /** A member's `#bond …` look-up in an internal group: read-only tools, small jobs only. */
-  lookup?: boolean;
   /** Arrived while the agent was answering this earlier task in the same chat. */
   afterTaskId?: number;
 }

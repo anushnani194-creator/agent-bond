@@ -1,3 +1,4 @@
+import fs from 'node:fs';
 import path from 'node:path';
 import { ClaudeCodeRunner } from './agent/claudeRunner.js';
 import { CodexRunner } from './agent/codexRunner.js';
@@ -20,6 +21,77 @@ import { ControlCenterServer } from './web/server.js';
 import { BaileysGateway, type DirectorySyncResult, type SyncedContactDirectoryItem } from './whatsapp/gateway.js';
 
 installCrashGuards();
+
+/** Writes data/agent-bond.pid; false when another live Agent Bond already holds it. */
+function takeInstanceLock(dataDir: string): boolean {
+  const file = path.join(dataDir, 'agent-bond.pid');
+  try {
+    const other = Number(fs.readFileSync(file, 'utf8').trim());
+    if (other && other !== process.pid) {
+      try {
+        process.kill(other, 0); // still alive?
+        return false;
+      } catch {
+        /* stale pid file */
+      }
+    }
+  } catch {
+    /* no pid file */
+  }
+  fs.mkdirSync(dataDir, { recursive: true });
+  fs.writeFileSync(file, String(process.pid));
+  process.on('exit', () => {
+    try {
+      if (fs.readFileSync(file, 'utf8').trim() === String(process.pid)) fs.unlinkSync(file);
+    } catch {
+      /* gone */
+    }
+  });
+  return true;
+}
+
+/**
+ * WhatsApp can't be trusted to tell you WhatsApp is broken: when the link stops working (not
+ * receiving, can't read your messages, logged out, down for 3+ min) a desktop notification pops up,
+ * and again when it works again. The web app shows the same state with Reconnect / Re-link buttons.
+ */
+function watchWhatsAppHealth(gateway: BaileysGateway, log: (level: 'info' | 'warn', text: string) => void): void {
+  const words: Record<string, string> = {
+    not_receiving: 'WhatsApp is connected but nothing is arriving. Open Agent Bond → Agent → Reconnect.',
+    broken_link: "WhatsApp can't read your messages. Open Agent Bond → Agent → Re-link and scan the QR code.",
+    logged_out: 'WhatsApp was logged out. Open Agent Bond → Agent → Re-link and scan the QR code.',
+    qr_ready: 'WhatsApp needs a QR scan. Open Agent Bond → Agent.',
+    down: 'WhatsApp has been disconnected for 3 minutes. It keeps retrying; Agent Bond → Agent → Reconnect to try now.',
+  };
+  let reported: string | null = null;
+  let badSince = 0;
+  const timer = setInterval(() => {
+    const { health } = gateway.getConnectionInfo();
+    const down = health === 'reconnecting' || health === 'disconnected' || health === 'connecting';
+    if (health === 'working') {
+      badSince = 0;
+      if (reported) notify('Agent Bond', 'WhatsApp is working again.');
+      if (reported) log('info', 'WhatsApp is working again.');
+      reported = null;
+      return;
+    }
+    badSince ||= Date.now();
+    const key = down ? (Date.now() - badSince >= 3 * 60_000 ? 'down' : null) : health;
+    if (!key || key === reported || !words[key]) return;
+    reported = key;
+    notify('Agent Bond', words[key]);
+    log('warn', words[key]);
+  }, 30_000);
+  timer.unref();
+}
+
+function notify(title: string, body: string): void {
+  try {
+    spawn('notify-send', ['-a', 'Agent Bond', '-u', 'critical', title, body], { stdio: 'ignore' }).on('error', () => {}).unref();
+  } catch {
+    /* no desktop */
+  }
+}
 
 async function main(): Promise<void> {
   const args = process.argv.slice(2);
@@ -69,6 +141,12 @@ async function main(): Promise<void> {
     return;
   }
 
+  // Only one Agent Bond may use this WhatsApp login: two copies fight over it ("replaced by another session").
+  if (!takeInstanceLock(config.dataDir)) {
+    console.error('Agent Bond is already running (see data/agent-bond.pid). Stop it first: `bond stop` or `systemctl --user stop agent-bond`.');
+    process.exit(1);
+  }
+
   // Full 24/7 Linux Server Daemon Mode (Agent Bond v2)
   let preflight = await runPreflight(config);
   console.log(formatPreflightCli(preflight));
@@ -114,7 +192,10 @@ async function main(): Promise<void> {
 
   // Load any previously activated groups into gateway allowlist on startup
   orchestrator.refreshTransportActiveGroups();
-  gateway.setOwnerDeskJid(db.getSetting(OWNER_DESK_SETTING));
+  // One private channel: the Owner's "Message yourself" chat. (A Bond Desk group from older versions is retired.)
+  if (db.getSetting(OWNER_DESK_SETTING)) db.setSetting(OWNER_DESK_SETTING, '');
+  gateway.setOwnerDeskJid(null);
+  watchWhatsAppHealth(gateway, (level, text) => orchestrator.log(level, 'whatsapp', text));
 
   // The Owner's WhatsApp "Message yourself" chat: asks for OKs when away, `@bond …` to talk to the agent.
   // The agent acting on its own: briefs, inbox/money watch, its follow-ups, nightly backups.

@@ -110,6 +110,17 @@ function bond(opts: { dir?: string; debounceMs?: number } = {}) {
   });
   const alerts: string[] = [];
   orch.on('alert', (a: { text: string }) => alerts.push(a.text));
+  // A reply to a member is always a draft for the Owner: `sent` records each reply Bond produced
+  // (drafts + the Owner's direct sends), `posted` only what really went into a group.
+  const posted: Array<{ jid: string; text: string }> = [];
+  const realSend = transport.sendTextMessage;
+  transport.sendTextMessage = async (jid, text, o) => {
+    const before = sent.length;
+    const id = await realSend(jid, text, o);
+    if (sent.length > before) posted.push(sent[sent.length - 1]);
+    return id;
+  };
+  orch.on('approval_created', (a: { groupJid: string; draftReply: string }) => sent.push({ jid: a.groupJid, text: a.draftReply }));
   return {
     dir,
     db,
@@ -117,6 +128,7 @@ function bond(opts: { dir?: string; debounceMs?: number } = {}) {
     runtime,
     transport,
     sent,
+    posted,
     calls,
     alerts,
     onBrain: (fn: typeof handler) => (handler = fn),
@@ -283,8 +295,9 @@ describe('after a restart', () => {
     expect(after.orch.recoverUnfinishedTasks()).toEqual({ resumed: 1, missed: 0 });
     await until(() => after.sent.length === 1);
     expect(after.sent[0]).toEqual({ jid: 'g-a@g.us', text: 'Answer: send the Acme invoice' });
+    expect(after.posted).toHaveLength(0); // a draft for the Owner, never posted on its own
     const task = after.db.listTasks()[0];
-    expect(task.status).toBe('completed');
+    expect(task.status).toBe('awaiting_approval');
     expect(task.attempts).toBe(1);
     expect(after.orch.recoverUnfinishedTasks()).toEqual({ resumed: 0, missed: 0 });
     await pause();
@@ -309,8 +322,11 @@ describe('after a restart', () => {
     fs.writeFileSync(path.join(before.dir, 'ws', 'work', 'invoice.pdf'), 'pdf');
     before.onBrain(async (ctx) => ({ ...reply(`Answer: ${ctx.message.body}`), files: ['work/invoice.pdf'] }));
     before.transport.sendDocument = () => new Promise(() => {}); // the process dies mid-upload
-    void send(before, member('g-a@g.us', 'Rahul', 'send the Acme invoice'));
-    await until(() => before.sent.length === 1);
+    await send(before, member('g-a@g.us', 'Rahul', 'send the Acme invoice'));
+    expect(before.posted).toHaveLength(0);
+    // The Owner approves the draft; the text goes out, then the process dies uploading the file.
+    void before.orch.resolveApproval(before.db.listApprovals('pending', 10)[0].id, 'approve_send');
+    await until(() => before.posted.length === 1);
     before.orch.shutdown();
     before.db.close();
 
@@ -318,8 +334,8 @@ describe('after a restart', () => {
     after.orch.recoverUnfinishedTasks();
     await pause();
     expect(after.calls).toHaveLength(0);
+    expect(after.posted).toHaveLength(0);
     expect(after.sent).toHaveLength(0);
-    expect(after.db.listTasks()[0].status).toBe('completed');
   });
 
   it('never sends a reply twice when it went out just before the restart', async () => {
@@ -362,18 +378,14 @@ describe('after a restart', () => {
     expect(after.db.getTaskById(priya.id)!.status).toBe('ignored');
   });
 
-  it('keeps old messages WhatsApp delivers after being offline for Needs me, bundled per sender', async () => {
+  it('drafts old mentions WhatsApp delivers after being offline — never posts them on its own', async () => {
     const b = bond();
     const sai = fromSender('91777@s.whatsapp.net');
     await send(b, member('g-a@g.us', 'Sai', 'send me the March invoice', { ...sai, timestampMs: Date.now() - 3 * HOUR }));
-    await send(b, member('g-a@g.us', 'Sai', 'and February too', { ...sai, timestampMs: Date.now() - 3 * HOUR + 60_000 }));
-    expect(b.calls).toHaveLength(0);
-    const missed = b.db.listTasksNeedingOwner();
-    expect(missed).toHaveLength(1);
-    expect(missed[0].job!.messageIds).toHaveLength(2);
-    b.orch.answerMissed(missed[0].id);
-    await until(() => b.sent.length === 1);
-    expect(b.calls[0].message.body).toBe('send me the March invoice\nand February too');
+    expect(b.calls).toHaveLength(1);
+    expect(b.sent).toEqual([{ jid: 'g-a@g.us', text: 'Answer: send me the March invoice' }]);
+    expect(b.posted).toHaveLength(0);
+    expect(b.db.listApprovals('pending', 10)).toHaveLength(1);
   });
 
   it('upgrades a database from before this change and still answers its waiting message', async () => {
@@ -411,14 +423,18 @@ describe('when a run fails', () => {
     await send(b, member('g-a@g.us', 'Rahul', 'send the Acme invoice'));
     expect(b.calls).toHaveLength(2);
     expect(b.sent).toHaveLength(1);
-    expect(b.db.listTasks()[0]).toMatchObject({ status: 'completed', attempts: 1, needsOwner: false });
+    expect(b.posted).toHaveLength(0);
+    expect(b.db.listTasks()[0]).toMatchObject({ status: 'awaiting_approval', attempts: 1, needsOwner: false });
   });
 
-  it('tries again when WhatsApp dropped while sending', async () => {
+  it('tries again when WhatsApp dropped while sending (the Owner\'s own !bond is sent directly)', async () => {
     const b = bond();
     b.failNextSends(1);
-    await send(b, member('g-a@g.us', 'Rahul', 'send the Acme invoice'));
-    expect(b.sent).toHaveLength(1);
+    await b.orch.handleRoutedMessage(
+      { kind: 'owner_group_message' },
+      { ...member('g-a@g.us', 'Owner', '!bond tell them the invoice is paid'), fromMe: true, senderJid: OWN, isMentioned: false }
+    );
+    await until(() => b.posted.length === 1);
     expect(b.db.listTasks()[0].status).toBe('completed');
   });
 

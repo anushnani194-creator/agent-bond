@@ -162,39 +162,6 @@ export function logProactive(db: BondDatabase, routine: string, text: string): v
   db.setSetting('proactive_log', JSON.stringify(log));
 }
 
-// ------------------------------------------------------------------ trusted teammates
-
-export interface TrustedPerson {
-  jid: string;
-  phone: string;
-  name: string;
-  addedMs: number;
-}
-
-const digits = (jid: string) => jid.split('@')[0]?.split(':')[0]?.replace(/\D/g, '') ?? '';
-
-export function listTrusted(db: BondDatabase): TrustedPerson[] {
-  try {
-    return JSON.parse(db.getSetting('trusted_people') ?? '[]') as TrustedPerson[];
-  } catch {
-    return [];
-  }
-}
-
-export function setTrusted(db: BondDatabase, person: { jid: string; name: string; phone?: string }, trusted: boolean): TrustedPerson[] {
-  const phone = person.phone || digits(person.jid);
-  const rest = listTrusted(db).filter((p) => p.jid !== person.jid && (!phone || p.phone !== phone));
-  const next = trusted ? [...rest, { jid: person.jid, phone, name: person.name, addedMs: Date.now() }] : rest;
-  db.setSetting('trusted_people', JSON.stringify(next));
-  return next;
-}
-
-/** The trusted teammate who sent this (matched by WhatsApp id or phone number), if any. */
-export function trustedSender(db: BondDatabase, senderJid: string): TrustedPerson | null {
-  const d = digits(senderJid);
-  return listTrusted(db).find((p) => p.jid === senderJid || (d.length >= 6 && p.phone === d)) ?? null;
-}
-
 // ------------------------------------------------------------------ routines
 
 export interface RoutineDef {

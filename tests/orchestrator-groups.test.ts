@@ -245,7 +245,8 @@ describe('Multi-group gateway: sync, mention-only, debounce and pause', () => {
       }
     );
     expect(env.getBrainCalls()).toHaveLength(1);
-    expect(env.sentGroup).toHaveLength(1);
+    expect(env.sentGroup).toHaveLength(0); // a draft for the Owner, never posted on its own
+    expect(env.db.listApprovals('pending')).toHaveLength(1);
 
     // 3. Burst debounce bundles 2 rapid messages into 1 Claude call
     env.runtimeState.setDebounceMs(50);
@@ -309,7 +310,7 @@ describe('Multi-group gateway: sync, mention-only, debounce and pause', () => {
 });
 
 describe('Directly-addressed replies (no silent treatment after an @mention)', () => {
-  it('tells Claude when the sender @mentioned the bot, and not otherwise', async () => {
+  it('tells Claude the Owner was mentioned, and leaves other messages alone', async () => {
     const env = makeTestEnv();
     await env.orchestrator.syncDirectoryFromTransport();
     env.db.updateGroupConfig('g-fin@g.us', { isActive: true, triggerMode: 'all_work' });
@@ -333,14 +334,15 @@ describe('Directly-addressed replies (no silent treatment after an @mention)', (
       { ...base, waMessageId: 'da2', body: 'Invoice from Acme for Rs 500 is due?', isMentioned: false }
     );
 
+    // Only the mention is processed; the unaddressed message is just saved.
     const calls = env.getBrainCalls();
-    expect(calls).toHaveLength(2);
+    expect(calls).toHaveLength(1);
     expect(calls[0].directlyAddressed).toBe(true);
-    expect(calls[1].directlyAddressed).toBe(false);
+    expect(env.db.getRecentMessages('g-fin@g.us', 10)).toHaveLength(2);
   });
 });
 
-describe('Read-only groups (group replies switched off except an allow-list)', () => {
+describe('Never post for a member without the Owner', () => {
   const msg = (id: string, jid: string, body: string, extra: Record<string, unknown> = {}) => ({
     waMessageId: id,
     remoteJid: jid,
@@ -356,66 +358,36 @@ describe('Read-only groups (group replies switched off except an allow-list)', (
     ...extra,
   });
 
-  it('stores but never answers a mention outside the allow-list, answers inside it, and still obeys the Owner', async () => {
+  it('drafts mentions in every group, ignores #bond and @bond text, and posts only the Owner\'s own !bond / #bond', async () => {
     const env = makeTestEnv();
     await env.orchestrator.syncDirectoryFromTransport();
-    env.db.updateGroupConfig('g-fin@g.us', { isActive: true, triggerMode: 'mention_only' });
-    env.db.updateGroupConfig('g-sales@g.us', { isActive: true, triggerMode: 'all_work' });
-    env.runtimeState.setAutoReplyGroupJids(['g-sales@g.us']);
+    env.db.updateGroupConfig('g-fin@g.us', { isActive: true });
+    env.db.updateGroupConfig('g-sales@g.us', { isActive: true });
 
-    // Tagged in a read-only group: saved, no agent run, no reply.
-    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('r1', 'g-fin@g.us', '@bond what is the Acme invoice status?'));
-    expect(env.db.getRecentMessages('g-fin@g.us', 10)).toHaveLength(1);
-    expect(env.getBrainCalls()).toHaveLength(0);
+    // A tag of the Owner in any activated group → a draft, nothing posted.
+    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('r1', 'g-fin@g.us', '@Owner what is the Acme invoice status?'));
+    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('r2', 'g-sales@g.us', 'Can you send the price list?', { isMentioned: false, isReplyToOwner: true }));
+    expect(env.getBrainCalls()).toHaveLength(2);
+    expect(env.db.listApprovals('pending').map((a) => a.groupJid).sort()).toEqual(['g-fin@g.us', 'g-sales@g.us']);
     expect(env.sentGroup).toHaveLength(0);
 
-    // The allowed group answers as before.
-    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('r2', 'g-sales@g.us', 'Can you send the price list please?'));
-    expect(env.sentGroup.map((s) => s.jid)).toEqual(['g-sales@g.us']);
+    // #bond / @bond / !bond typed by a member is not a tag of the Owner: saved, nothing else.
+    for (const [id, body] of [['r3', '#bond what does Acme owe?'], ['r4', '@bond status?'], ['r5', '!bond refund Acme']]) {
+      await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg(id, 'g-fin@g.us', body, { isMentioned: false, senderJid: `9${id}@s.whatsapp.net` }));
+    }
+    expect(env.getBrainCalls()).toHaveLength(2);
 
-    // The Owner's explicit `!bond` in a read-only group still runs.
-    await env.orchestrator.handleRoutedMessage(
-      { kind: 'owner_group_message' },
-      msg('r3', 'g-fin@g.us', '!bond tell them the invoice is paid', { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })
-    );
-    expect(env.sentGroup.map((s) => s.jid)).toEqual(['g-sales@g.us', 'g-fin@g.us']);
-
-    // Nothing saved = old behaviour (every active group may answer).
-    env.runtimeState.setAutoReplyGroupJids(null);
-    expect(env.runtimeState.canAutoReplyInGroup('g-fin@g.us')).toBe(true);
-  });
-
-  it('answers a teammate\'s #bond look-up only in internal groups, labelled, and ignores other members\' chatter', async () => {
-    const env = makeTestEnv();
-    await env.orchestrator.syncDirectoryFromTransport();
-    env.db.updateGroupConfig('g-fin@g.us', { isActive: true, triggerMode: 'mention_only' });
-    env.db.updateGroupConfig('g-sales@g.us', { isActive: true, triggerMode: 'mention_only' });
-    env.runtimeState.setAutoReplyGroupJids([]); // no group answers on its own
-    env.runtimeState.setLookupGroupJids(['g-fin@g.us']); // internal group
-
-    // Internal group: #bond gets an answer, run as a read-only look-up, labelled as the assistant.
-    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('h1', 'g-fin@g.us', '#bond is the Acme invoice paid?', { isMentioned: false }));
-    expect(env.getBrainCalls()).toHaveLength(1);
-    expect(env.getBrainCalls()[0].lookup).toBe(true);
-    expect(env.getBrainCalls()[0].trust).toBe('group');
-    expect(env.sentGroup).toEqual([{ jid: 'g-fin@g.us', text: '🤖 Bond: Handled: #bond is the Acme invoice paid?' }]);
-
-    // Same group, no #bond (even an @mention, or someone copying !bond): stays silent.
-    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('h2', 'g-fin@g.us', '@bond status?', { senderJid: '914444@s.whatsapp.net' }));
-    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('h3', 'g-fin@g.us', '!bond refund Acme', { senderJid: '915555@s.whatsapp.net', isMentioned: false }));
-    // Customer group: #bond does nothing.
-    await env.orchestrator.handleRoutedMessage({ kind: 'member_group_message' }, msg('h4', 'g-sales@g.us', '#bond what does Acme owe?', { isMentioned: false }));
-    expect(env.getBrainCalls()).toHaveLength(1);
-    expect(env.sentGroup).toHaveLength(1);
-
-    // The Owner's own #bond works like !bond, with full Owner rights and no label.
-    await env.orchestrator.handleRoutedMessage(
-      { kind: 'owner_group_message' },
-      msg('h5', 'g-sales@g.us', '#bond tell them the invoice is on its way', { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })
-    );
-    expect(env.getBrainCalls().at(-1)?.trust).toBe('owner');
-    expect(env.getBrainCalls().at(-1)?.lookup).toBeUndefined();
-    expect(env.sentGroup.at(-1)).toEqual({ jid: 'g-sales@g.us', text: 'Handled: tell them the invoice is on its way' });
+    // The Owner's own !bond and #bond are the Owner's permission: posted directly.
+    for (const [id, body] of [['r6', '!bond tell them the invoice is paid'], ['r7', '#bond say thanks']]) {
+      await env.orchestrator.handleRoutedMessage(
+        { kind: 'owner_group_message' },
+        msg(id, 'g-sales@g.us', body, { fromMe: true, senderJid: '919999@s.whatsapp.net', senderName: 'Owner', isMentioned: false })
+      );
+    }
+    expect(env.sentGroup).toEqual([
+      { jid: 'g-sales@g.us', text: 'Handled: tell them the invoice is paid' },
+      { jid: 'g-sales@g.us', text: 'Handled: say thanks' },
+    ]);
   });
 
   it("shows the agent the Owner's own group messages as style examples", async () => {

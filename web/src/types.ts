@@ -73,10 +73,6 @@ export interface SyncedGroup {
   isActive: boolean;
   isPaused: boolean;
   triggerMode: 'mention_only' | 'all_work';
-  /** The agent answers members here on its own. Off = read only (your !bond / @group still work). */
-  autoReply?: boolean;
-  /** Teammates can ask read-only look-ups with #bond. */
-  lookup?: boolean;
   replyToOwnerTriggers: boolean;
   toneInstructions: string;
   replySignature: string;
@@ -158,8 +154,15 @@ export type WhatsAppStatus =
   | 'connected'
   | 'logged_out';
 
+/** Is WhatsApp really working — not just "connected"? (see gateway computeHealth) */
+export type WhatsAppHealth = 'working' | 'not_receiving' | 'broken_link' | WhatsAppStatus;
+
 export interface WhatsAppConnectionInfo {
   status: WhatsAppStatus;
+  health?: WhatsAppHealth;
+  lastMessageAt?: string | null;
+  watchingSince?: string | null;
+  ownDecryptFailures?: number;
   connectedSince: string | null;
   reconnectAttempts: number;
   nextRetryAt: string | null;
@@ -291,11 +294,9 @@ export interface AgentOverview {
   skills: Array<{ name: string; description: string }>;
 }
 
-/** One line on who the agent answers in a group, shared by the Groups page and the Chat header. */
+/** One line on what the agent does in a group, shared by the Groups page and the Chat header. */
 export function replyRuleText(g: SyncedGroup): string {
   if (!g.isActive) return 'agent not watching';
-  if (g.isPaused) return 'agent paused here';
-  if (g.autoReply === false) return g.lookup ? 'read only · team can ask #bond' : 'read only · never replies';
-  const base = g.triggerMode === 'mention_only' ? 'replies when @mentioned' : 'replies to work messages';
-  return g.lookup ? `${base} · team can ask #bond` : base;
+  if (g.isPaused) return 'reads only · drafts paused';
+  return 'reads all · drafts for you when you\'re mentioned';
 }
