@@ -5,6 +5,7 @@ import path from 'node:path';
 import { afterEach, describe, expect, it } from 'vitest';
 import type { AgentBrain, AgentResult, AgentRunContext } from '../src/agent/brain.js';
 import { ClaudeCodeRunner } from '../src/agent/claudeRunner.js';
+import { writePolicy } from '../src/agent/toolPolicy.js';
 import { AgentOrchestrator } from '../src/agent/orchestrator.js';
 import { ensureWorkspaceInitialized, loadConfig } from '../src/config.js';
 import { RuntimeControlPlane } from '../src/control/runtimeState.js';
@@ -192,6 +193,22 @@ describe('using the computer', () => {
     const group = runner.buildArgs({ ...base, trust: 'group' });
     expect(group[group.indexOf('--settings') + 1]).toBe(path.join(config.agentWorkspaceDir, '.claude', 'settings.json'));
     expect(group.slice(group.indexOf('--disallowedTools'))).toEqual(['--disallowedTools', 'Bash', 'Edit', 'Write', 'NotebookEdit']);
+  });
+
+  it('gives a #bond look-up only the read tools of business Gmail, Sheets and Stripe', () => {
+    const { config } = setup();
+    const G = 'mcp__claude_ai_Gmail_1bbd615a', S = 'mcp__claude_ai_Google_Sheets_c6ee479c', ST = 'mcp__claude_ai_Stripe', D = 'mcp__claude_ai_Google_Drive_73dad09c', PG = 'mcp__claude_ai_Gmail';
+    writePolicy(config.agentWorkspaceDir, {
+      businessAccount: 'x', privateReads: true, workbench: true,
+      connectors: { [G]: { enabled: true }, [S]: { enabled: true }, [ST]: { enabled: true }, [D]: { enabled: true }, [PG]: { enabled: false } },
+      knownTools: [`${G}__search_threads`, `${G}__send_message`, `${G}__trash_thread`, `${S}__get_values`, `${S}__update_values`,
+        `${ST}__stripe_api_read`, `${ST}__stripe_api_write`, `${D}__search_files`, `${PG}__search_threads`],
+    } as never);
+    const runner = new ClaudeCodeRunner(config);
+    const args = runner.buildArgs({ message: {} as never, recentHistory: [], historySearchHits: [], trust: 'group', lookup: true });
+    const allowed = args.slice(args.indexOf('--allowedTools') + 1, args.indexOf('--disallowedTools'));
+    expect(allowed.sort()).toEqual([`${G}__search_threads`, `${S}__get_values`, `${ST}__stripe_api_read`].sort());
+    expect(args.slice(args.indexOf('--disallowedTools'))).toEqual(['--disallowedTools', 'Bash', 'Edit', 'Write', 'NotebookEdit']);
   });
 
   it('looks back through history with tools/history', () => {

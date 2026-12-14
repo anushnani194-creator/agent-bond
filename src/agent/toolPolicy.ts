@@ -148,6 +148,22 @@ export function taskAllowedTools(policy: AgentPolicy): string[] {
   });
 }
 
+/** Connectors members may read from with `#bond` (business accounts only, when switched on). */
+export const LOOKUP_CONNECTORS = ['Gmail', 'Google_Sheets', 'Stripe'];
+
+/**
+ * Tools for a member's `#bond` look-up: only the read-only tools of the enabled business Gmail,
+ * Sheets and Stripe connectors. Everything else is refused by the CLI.
+ */
+export function lookupAllowedTools(policy: AgentPolicy): string[] {
+  return policy.knownTools.filter((t) => {
+    const conn = connectorOf(t);
+    if (!conn || !isConnectorEnabled(policy, conn)) return false;
+    const name = conn.replace(/^mcp__claude_ai_/, '').replace(/_[0-9a-f]{8}$/, '');
+    return LOOKUP_CONNECTORS.includes(name) && classifyTool(t) === 'read';
+  });
+}
+
 export function privateAllowedTools(policy: AgentPolicy): string[] {
   return policy.knownTools.filter((t) => isAutoAllowedInPrivate(policy, t));
 }

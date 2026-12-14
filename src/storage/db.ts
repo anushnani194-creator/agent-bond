@@ -481,6 +481,19 @@ export class BondDatabase {
     return rows.map((r) => this.mapMessage(r)).reverse();
   }
 
+  /** The Owner's own recent text messages across groups (newest last) — examples of how they write. */
+  public getRecentOwnerMessages(limit = 12, preferGroupJid?: string): GroupMessageRecord[] {
+    const rows = this.raw
+      .prepare(
+        `SELECT * FROM group_messages
+         WHERE role = 'owner' AND length(trim(body)) >= 3 AND body NOT LIKE '!%'
+         ORDER BY (group_jid = ?) DESC, timestamp_ms DESC, id DESC
+         LIMIT ?`
+      )
+      .all(preferGroupJid ?? '', limit) as Array<Record<string, unknown>>;
+    return rows.map((r) => this.mapMessage(r)).reverse();
+  }
+
   public hasOwnerRepliedSince(groupJid: string, sinceTimestampMs: number): boolean {
     const row = this.raw
       .prepare(

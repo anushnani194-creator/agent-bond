@@ -195,20 +195,22 @@ describe('the proactive engine', () => {
 
   it('sends the morning brief once, and stays quiet when a watch finds nothing', async () => {
     const { config, db, engine, outputs, self, calls } = setup();
-    const nine = new Date('2030-01-02T09:05');
+    const ten = new Date('2030-01-02T10:05');
     outputs.push(out('Good morning ☀️\n• Nothing urgent.'));
-    expect(await engine.tick(nine)).toContain('morning_brief');
+    expect(await engine.tick(new Date('2030-01-02T09:05'))).not.toContain('morning_brief');
+    expect(await engine.tick(ten)).toContain('morning_brief');
     await tick();
     expect(calls[0].ownerChat?.question).toMatch(/good-morning brief/);
     expect(self.at(-1)).toMatch(/Good morning/);
-    expect(await engine.tick(new Date('2030-01-02T09:30'))).not.toContain('morning_brief');
+    expect(await engine.tick(new Date('2030-01-02T10:30'))).not.toContain('morning_brief');
 
-    // Inbox watch only runs with the business Gmail on, and silence is fine.
-    expect(await engine.tick(new Date('2030-01-02T10:05'))).toEqual([]);
+    // Inbox watch only runs with the business Gmail on, once a day from 10:00, and silence is fine.
+    expect(await engine.tick(new Date('2030-01-02T10:35'))).toEqual([]);
     writePolicy(config.agentWorkspaceDir, { businessAccount: 'x', privateReads: true, workbench: true, connectors: { mcp__claude_ai_Gmail_1bbd615a: { enabled: true } }, knownTools: [] });
     const before = self.length;
     outputs.push(out(null));
-    expect(await engine.tick(new Date('2030-01-02T10:06'))).toEqual(['inbox_watch']);
+    expect(await engine.tick(new Date('2030-01-02T10:36'))).toEqual(['inbox_watch']);
+    expect(await engine.tick(new Date('2030-01-02T14:36'))).toEqual([]);
     expect(self.length).toBe(before);
   });
 

@@ -113,6 +113,8 @@ interface TaskOptions {
   sendDirect?: boolean;
   /** Web-chat @group draft: shown inline in Chat instead of in Needs me. */
   ownerPreview?: boolean;
+  /** A member's `#bond` look-up in an internal group (read-only tools, small jobs). */
+  lookup?: boolean;
 }
 
 interface AckHandle {
@@ -347,7 +349,8 @@ export class AgentOrchestrator extends EventEmitter {
 
     const prefix = this.runtimeState.getOwnerTriggerPrefix();
     const escaped = prefix.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-    const summon = new RegExp(`^${escaped}\\s+([\\s\\S]+)$`, 'i').exec((saved.transcript || saved.body).trim());
+    // The Owner's own `#bond …` works exactly like `!bond …`.
+    const summon = new RegExp(`^(?:${escaped}|#bond)\\s+([\\s\\S]+)$`, 'i').exec((saved.transcript || saved.body).trim());
     if (!summon || this.runtimeState.isMasterPaused()) return;
 
     const group = this.deps.db.getSyncedGroup(saved.groupJid);
@@ -377,11 +380,22 @@ export class AgentOrchestrator extends EventEmitter {
       ownJids: ownJid ? [ownJid] : [],
       aliases: group ? [group.handle, 'bond', 'agentbond'] : ['bond', 'agentbond'],
     });
-    const isMentioned = Boolean(msg.isMentioned || detected.isMentioned);
+    const burstKey = `${saved.groupJid}::${saved.senderJid}`;
+    // `#bond …` from a teammate in an internal group = a read-only look-up (a follow-up joins it).
+    const lookupGroup = this.runtimeState.canLookupInGroup(saved.groupJid);
+    const lookup = lookupGroup && (isMemberLookup(saved.transcript || saved.body) || this.openTasks.has(burstKey));
+    const isMentioned = Boolean(msg.isMentioned || detected.isMentioned) || lookup;
     const isReplyToOwner = Boolean((group ? group.replyToOwnerTriggers : true) && (msg.isReplyToOwner || detected.isReplyToOwner));
     const directlyAddressed = isMentioned || isReplyToOwner;
 
-    const burstKey = `${saved.groupJid}::${saved.senderJid}`;
+    // Read-only group: the message is stored (for history, briefs and learning) but never answered.
+    if (!lookup && !this.runtimeState.canAutoReplyInGroup(saved.groupJid)) {
+      if (directlyAddressed) {
+        this.log('info', 'triage', `${saved.senderName} addressed you in ${group?.subject ?? saved.groupJid} — read only, not replying (group replies are off there).`, { messageId: saved.id });
+      }
+      return;
+    }
+
     // "@bond send the invoice" … "for March please": the follow-up joins their task even unaddressed.
     if ((group?.triggerMode ?? 'all_work') === 'mention_only' && !directlyAddressed && !this.openTasks.has(burstKey)) return;
 
@@ -399,7 +413,7 @@ export class AgentOrchestrator extends EventEmitter {
       if (missed?.needsOwner && missed.job) {
         this.deps.db.updateTask(missed.id, { job: { ...missed.job, messageIds: [...missed.job.messageIds, saved.id] } });
       } else {
-        const task = this.addMissed(saved, { kind: 'member', messageIds: [saved.id], directlyAddressed }, this.offlineReason(saved));
+        const task = this.addMissed(saved, { kind: 'member', messageIds: [saved.id], directlyAddressed, ...(lookup ? { lookup } : {}) }, this.offlineReason(saved));
         this.openMissed.set(burstKey, task.id);
       }
       return;
@@ -412,7 +426,7 @@ export class AgentOrchestrator extends EventEmitter {
     const openTask = open ? this.deps.db.getTaskById(open.taskId) : null;
     if (open && openTask?.job) {
       this.deps.db.updateTask(openTask.id, {
-        job: { ...openTask.job, messageIds: [...openTask.job.messageIds, saved.id], directlyAddressed: openTask.job.directlyAddressed || directlyAddressed },
+        job: { ...openTask.job, messageIds: [...openTask.job.messageIds, saved.id], directlyAddressed: openTask.job.directlyAddressed || directlyAddressed, ...(lookup || openTask.job.lookup ? { lookup: true } : {}) },
         ...(open.timer ? { notBeforeMs: Date.now() + debounceMs } : {}),
       });
       if (open.timer) {
@@ -427,7 +441,7 @@ export class AgentOrchestrator extends EventEmitter {
     const busyWith = this.runningTask.get(saved.groupJid);
     const task = this.createJobTask(
       saved,
-      { kind: 'member', messageIds: [saved.id], directlyAddressed, ...(busyWith ? { afterTaskId: busyWith } : {}) },
+      { kind: 'member', messageIds: [saved.id], directlyAddressed, ...(lookup ? { lookup } : {}), ...(busyWith ? { afterTaskId: busyWith } : {}) },
       debounceMs > 0 ? Date.now() + debounceMs : null
     );
     this.log('info', 'queue', `Looking at a message from ${saved.senderName}.`, { taskId: task.id, groupJid: saved.groupJid });
@@ -524,6 +538,7 @@ export class AgentOrchestrator extends EventEmitter {
         sendDirect: job.sendDirect,
         forceApproval: job.forceApproval,
         ownerPreview: job.ownerPreview,
+        lookup: job.lookup,
         previousReply: previous?.groupReply ?? null,
       });
     } finally {
@@ -716,8 +731,12 @@ export class AgentOrchestrator extends EventEmitter {
       historySearchHits: query ? searchGroupHistory(this.deps.db, message.groupJid, query, 6) : [],
       groupName: group?.subject,
       groupTone: group?.toneInstructions || undefined,
+      ownerStyleSamples: this.deps.db
+        .getRecentOwnerMessages(12, message.groupJid)
+        .map((m) => m.body.replace(/\s+/g, ' ').trim().slice(0, 200)),
       ownerInstruction: opts.ownerInstruction,
       directlyAddressed: opts.directlyAddressed,
+      ...(opts.lookup && !opts.ownerInstruction ? { lookup: true } : {}),
       ...(opts.previousReply ? { answeredJustBefore: opts.previousReply } : {}),
       trust: message.role === 'owner' || opts.ownerInstruction ? 'owner' : 'group',
       trustedSender: message.role !== 'owner' ? trustedSender(this.deps.db, message.senderJid)?.name ?? (undefined as string | undefined) : undefined,
@@ -952,6 +971,13 @@ export class AgentOrchestrator extends EventEmitter {
       this.finishTask(taskId, 'ignored', { internalNotes: 'Agent was paused.' });
       return;
     }
+    // A member's message (saved before replies were switched off, or recovered after a restart) is
+    // never answered in a read-only group. Owner instructions and drafts the Owner asked for still run.
+    const allowedLookup = opts.lookup && this.runtimeState.canLookupInGroup(message.groupJid);
+    if (!opts.ownerInstruction && !opts.ownerPreview && !allowedLookup && message.role === 'member' && !this.runtimeState.canAutoReplyInGroup(message.groupJid)) {
+      this.finishTask(taskId, 'ignored', { internalNotes: 'Group replies are off for this group (read only).' });
+      return;
+    }
     const group = opts.group ?? this.deps.db.getSyncedGroup(message.groupJid);
     const before = this.deps.db.getTaskById(taskId);
     this.deps.db.updateTask(taskId, { status: 'processing', startedAt: new Date().toISOString() });
@@ -1050,7 +1076,9 @@ export class AgentOrchestrator extends EventEmitter {
     }
 
     const doc = this.saveDocument(message, output);
-    const reply = this.formatGroupReply(output.group_reply, group);
+    const formatted = this.formatGroupReply(output.group_reply, group);
+    // `#bond` answers go out from the Owner's number: label them so nobody mistakes them for the Owner.
+    const reply = formatted && opts.lookup && !opts.ownerInstruction && !formatted.startsWith(LOOKUP_LABEL) ? `${LOOKUP_LABEL} ${formatted}` : formatted;
     if (!output.should_reply || !reply) {
       ack.cancel();
       this.finishTask(taskId, 'ignored', { internalNotes: output.internal_notes, skillUsed: output.skill_used });
@@ -1279,6 +1307,8 @@ export class AgentOrchestrator extends EventEmitter {
             `1. Run \`tools/history day ${date}\` and \`tools/history did --days 1\`.`,
             `2. Write memory/journal/${date}.md: who asked what, what you did, what is still open (with names and amounts), anything to follow up tomorrow. Short bullet points.`,
             '3. Add lasting facts you learned today (customers, prices, people, preferences, decisions) to the right memory/*.md file, without duplicates.',
+            '4. Look at the messages the Owner wrote in the groups today (role owner in the history). Keep a short "## Owner writing style" section in memory/preferences.md up to date:',
+            '   how they greet, typical length, language mix (English/Hindi/Hinglish…), emoji use, formality, common phrases, how they handle payment or delivery questions. Update it in place, no duplicates; skip if they wrote nothing new.',
             'Then reply with one line saying what you wrote.',
           ].join('\n'),
           activeGroups: this.deps.db.listSyncedGroups(true).map((g) => g.subject),
@@ -1708,6 +1738,14 @@ function legacyJob(db: BondDatabase, task: TaskRecord): TaskJob | null {
 }
 
 /** A failed run is tried again (up to 3 runs; a timeout only once more) unless trying again can't help. */
+/** Every `#bond` answer starts with this, so the group knows it's the assistant, not the Owner. */
+export const LOOKUP_LABEL = '🤖 Bond:';
+
+/** `#bond …` anywhere in a message (not `#bonding`). */
+export function isMemberLookup(text: string): boolean {
+  return /(^|[\s(])#bond(?![\w-])/i.test(text ?? '');
+}
+
 export function shouldRetry(errMsg: string, attempts: number): boolean {
   if (/not logged in|\/login|invalid api key|authentication_error|oauth token|credit balance|ENOENT|is paused|no longer saved/i.test(errMsg)) return false;
   if (/timed out/i.test(errMsg)) return attempts < 2;

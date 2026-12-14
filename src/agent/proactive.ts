@@ -231,9 +231,9 @@ export const ROUTINES: RoutineDef[] = [
     id: 'morning_brief',
     name: 'Morning brief',
     description: 'What needs you today: waiting approvals, overdue invoices, unanswered questions, promises due.',
-    when: 'Every day at 9:00',
+    when: 'Every day at 10:00',
     defaultOn: true,
-    due: dailyDue(9, 0, 4),
+    due: dailyDue(10, 0, 4),
     prompt: (now) => {
       const y = new Date(now.getTime() - 86_400_000);
       return [
@@ -249,12 +249,12 @@ export const ROUTINES: RoutineDef[] = [
   {
     id: 'inbox_watch',
     name: 'Inbox watch',
-    description: 'Checks the business Gmail for bills, payments and customers waiting on a reply; drafts replies. Tells you only when it matters.',
-    when: 'Every 2 hours, 10:00–20:00',
+    description: 'Once a day, checks the business Gmail for bills, payments and customers waiting on a reply; drafts replies. Tells you only when it matters.',
+    when: 'Every day at 10:00',
     defaultOn: true,
     needs: 'Gmail',
     model: 'sonnet',
-    due: (now, last) => now.getHours() >= 10 && now.getHours() < 20 && now.getTime() - last >= 2 * 3600_000 - 60_000,
+    due: dailyDue(10, 0, 8),
     prompt: (_now, last) =>
       [
         `Check the business Gmail inbox for new mail since ${sinceText(last, 24)}.`,

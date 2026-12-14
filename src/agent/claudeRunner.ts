@@ -3,7 +3,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import type { AppConfig } from '../types.js';
 import { ensureAgentSettings, ensureOwnerSettings } from './agentSettings.js';
-import { privateAllowedTools, readPolicy } from './toolPolicy.js';
+import { privateAllowedTools, lookupAllowedTools, readPolicy } from './toolPolicy.js';
 import {
   AGENT_OUTPUT_JSON_SCHEMA,
   buildAgentPrompt,
@@ -102,6 +102,9 @@ export function parseClaudeCliJson(rawStdout: string): AgentResult {
  * permission allow-list in agent-workspace/.claude/settings.json. Anything not allowed is refused by
  * the CLI and reported back as a permission request for the Owner.
  */
+/** A member's `#bond` look-up gets this long at most. */
+export const LOOKUP_TIMEOUT_MS = 90_000;
+
 export class ClaudeCodeRunner implements AgentBrain {
   constructor(
     private readonly config: AppConfig,
@@ -128,8 +131,10 @@ export class ClaudeCodeRunner implements AgentBrain {
     // connectors without asking. Group runs: the plain settings, and no programs or file writes at all.
     args.push('--settings', owner ? ensureOwnerSettings(ws) : ensureAgentSettings(ws));
     const allow = new Set(context.resume?.allowTools ?? []);
+    // A member's `#bond` look-up: read-only Gmail / Sheets / Stripe, nothing else.
+    if (context.lookup && !owner) for (const t of lookupAllowedTools(readPolicy(ws))) allow.add(t);
     // The Owner, and teammates the Owner trusts, get look-ups/drafts on the business connectors.
-    if (owner || context.trustedSender) for (const t of privateAllowedTools(readPolicy(ws))) allow.add(t);
+    else if (owner || context.trustedSender) for (const t of privateAllowedTools(readPolicy(ws))) allow.add(t);
     const session = context.resume?.sessionId ?? context.continueSession;
     if (session) args.push('--resume', session);
     if (allow.size > 0) args.push('--allowedTools', ...allow);
@@ -141,7 +146,8 @@ export class ClaudeCodeRunner implements AgentBrain {
     const prompt = context.resume ? context.resume.note : buildAgentPrompt(context);
     const { stdout, stderr, code } = await runCli(this.getBin(), this.buildArgs(context), prompt, {
       cwd: this.config.agentWorkspaceDir,
-      timeoutMs: this.config.claudeTimeoutMs,
+      // Look-ups are small jobs: a short time limit keeps them from eating the Owner's plan.
+      timeoutMs: context.lookup ? Math.min(LOOKUP_TIMEOUT_MS, this.config.claudeTimeoutMs) : this.config.claudeTimeoutMs,
       label: 'Claude CLI',
       env: agentEnv(this.config),
     });
