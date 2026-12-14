@@ -61,6 +61,8 @@ export function describeDisconnectCode(code: number | null | undefined): string 
       return 'Forbidden (account restricted)';
     case DisconnectReason.unavailableService:
       return 'WhatsApp service unavailable';
+    case 405:
+      return 'WhatsApp rejected the client version (outdated) — fetching the latest version';
     default:
       return code ? `Disconnected (code ${code})` : 'Disconnected (network error)';
   }
@@ -455,7 +457,12 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     }
   }
 
-  /** Fetch the WA web version once per process (with timeout) instead of on every reconnect. */
+  /**
+   * Fetch the WA web version (with timeout) instead of on every reconnect.
+   * Only a version that was really fetched is cached: on a network error Baileys silently returns
+   * its bundled (often outdated) version with isLatest=false, and WhatsApp rejects that with 405.
+   * Caching it at boot (network not up yet) made every later reconnect fail with 405 forever.
+   */
   private async resolveVersion(): Promise<WAVersion | undefined> {
     if (this.cachedVersion) return this.cachedVersion;
     try {
@@ -463,11 +470,14 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
         fetchLatestBaileysVersion(),
         new Promise<null>((resolve) => setTimeout(() => resolve(null), 10_000).unref()),
       ]);
-      if (res?.version) this.cachedVersion = res.version;
+      if (res?.version && res.isLatest) {
+        this.cachedVersion = res.version;
+        return res.version;
+      }
     } catch {
-      // fall back to Baileys' bundled default version
+      // fall through to Baileys' bundled default version (not cached; retried next connect)
     }
-    return this.cachedVersion ?? undefined;
+    return undefined;
   }
 
   /** Close any previous socket and make its handlers inert so they can't fire twice. */
@@ -496,6 +506,8 @@ export class BaileysGateway extends EventEmitter implements WhatsAppTransport {
     this.connectedSince = null;
     const reason = reasonOverride ?? describeDisconnectCode(code);
     this.lastDisconnect = { code, reason, at: new Date().toISOString() };
+    // 405 = WhatsApp rejected our client version: forget it so the next connect fetches a fresh one.
+    if (code === 405) this.cachedVersion = null;
 
     if (code === DisconnectReason.loggedOut) {
       this.teardownSocket();
